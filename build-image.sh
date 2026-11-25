@@ -174,8 +174,6 @@ ext_flush() {
 
 ext_get() { debugfs -R "dump -p $1 $2" "$EXT" 2>/dev/null; [ -f "$2" ] || die "Not found in image: $1"; }
 
-ext_exists() { debugfs -R "stat $1" "$EXT" 2>&1 | grep -q '^Inode:'; }
-
 # ext_mkdir /a/b/c  (like mkdir -p, owned by root)
 ext_mkdir() {
     local path="" part

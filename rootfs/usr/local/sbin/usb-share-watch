@@ -33,6 +33,11 @@ READONLY = CONF.get("USB_READONLY", "1")
 with open(DEVICE_FILE) as f:
     DEVICE = f.read().strip()
 
+# The USB IDs and names make the gadget look like a SanDisk Cruzer Switch
+# flash drive. They come from the original rpi-usb.sh (now in inplace/), most
+# likely because some USB hosts (TVs, car radios, printers, ...) only accept
+# drives they know. They are SanDisk's IDs, not ours: change them if your
+# host accepts any mass storage device.
 CMD_MOUNT = [
     "modprobe", "g_mass_storage",
     f"file={DEVICE}", "stall=0", f"ro={READONLY}", "removable=1",
