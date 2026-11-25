@@ -13,7 +13,8 @@
 #      user, hostname, SSH and Wi-Fi client, and optionally a Wi-Fi access
 #      point and a read-only root overlay
 #   4. optionally preinstall packages in a qemu chroot (needs root)
-#   5. compress the result to .img.xz (small, Imager flashes it directly)
+#   5. optionally (-z) compress the result to .img.xz (small to transfer,
+#      Imager flashes it directly)
 #
 # On first boot the Pi grows the root partition to a fixed size (default 3G)
 # and creates a separate FAT32 partition (p3) in the rest of the card, which
@@ -43,6 +44,7 @@ SOURCE_IMAGE=""
 SOURCE_URL=""
 SOURCE_SHA256=""
 USE_CHROOT=1
+COMPRESS=0
 AP_SSID=""
 AP_PASSWORD=""
 AP_ADDRESS="192.168.4.1/24"
@@ -63,13 +65,16 @@ Usage: $0 [options]
             zero2 = Raspberry Pi Zero 2 W, 64-bit image
   -r SIZE   size of the root partition, applied on first boot (default:
             ${ROOT_SIZE}); the rest of the SD card becomes USB storage
-  -o FILE   output image (default: WORK_DIR/<name>-usb-storage.img.xz)
-  -u URL    download this Raspberry Pi OS image (.img.xz or .img) instead of
+  -o FILE   output image (default: WORK_DIR/<name>-usb-storage.img, with -z
+            .img.xz); a name ending with .xz implies -z
+  -z        compress the output with xz (slow, but ~4x smaller)
+  -u URL    download this Raspberry Pi OS image (raw or compressed with
+            xz, gzip, zstd, bzip2 or zip) instead of
             the latest Lite for the model (zero: ${LATEST_URL_ARMHF},
             zero2: ${LATEST_URL_ARM64})
   -s HASH   expected sha256 of the downloaded/local image; without it the
             checksum is taken from URL.sha256 (if the server provides one)
-  -i FILE   use a local Raspberry Pi OS image (.img.xz or .img)
+  -i FILE   use a local Raspberry Pi OS image (raw or compressed, as -u)
   -w DIR    work/download directory (default: ${WORK_DIR})
   -n        do not install packages via chroot, install them on first boot
             (the chroot needs root and qemu-user-static)
@@ -98,7 +103,7 @@ EOF
     exit "${1:-0}"
 }
 
-while getopts "m:r:o:u:s:i:w:nU:K:k:H:W:P:a:p:c:Oh" opt; do
+while getopts "m:r:o:u:s:i:w:nzU:K:k:H:W:P:a:p:c:Oh" opt; do
     case "$opt" in
         m) MODEL="$OPTARG" ;;
         r) ROOT_SIZE="$OPTARG" ;;
@@ -108,6 +113,7 @@ while getopts "m:r:o:u:s:i:w:nU:K:k:H:W:P:a:p:c:Oh" opt; do
         i) SOURCE_IMAGE="$OPTARG" ;;
         w) WORK_DIR="$OPTARG" ;;
         n) USE_CHROOT=0 ;;
+        z) COMPRESS=1 ;;
         U) USER_NAME="$OPTARG" ;;
         K) USER_PASSWORD="$OPTARG" ;;
         k) SSH_KEY_FILE="$OPTARG" ;;
@@ -182,7 +188,7 @@ if [ "$USE_CHROOT" -eq 1 ] && [ "$(id -u)" -ne 0 ]; then
     USE_CHROOT=0
 fi
 
-for cmd in curl sha256sum xz sfdisk e2fsck resize2fs debugfs mcopy mtype truncate numfmt openssl; do
+for cmd in curl sha256sum sfdisk e2fsck resize2fs debugfs mcopy mtype truncate numfmt openssl; do
     command -v "$cmd" >/dev/null || die "Missing tool: $cmd (packages: curl xz-utils fdisk e2fsprogs mtools openssl)"
 done
 
@@ -199,11 +205,8 @@ if [ -z "$SOURCE_IMAGE" ]; then
     URL=$(curl -fsSL -o /dev/null -w '%{url_effective}' "${SOURCE_URL:-$LATEST_URL}") \
         || die "Cannot reach ${SOURCE_URL:-$LATEST_URL}"
     NAME=$(basename "${URL%%[?#]*}")
+    [ -n "$NAME" ] && [ "$NAME" != / ] || NAME=image
     echo "$URL"
-    case "$NAME" in
-        *.img.xz|*.img) ;;
-        *) die "Unsupported image type '${NAME}', expected .img.xz or .img." ;;
-    esac
 
     if [ ! -f "${WORK_DIR}/${NAME}" ]; then
         log "Downloading ${NAME}"
@@ -233,22 +236,47 @@ if [ -n "$SOURCE_SHA256" ]; then
 else
     echo "WARNING: no checksum available, the image is not verified (use -s SHA256)."
 fi
-BASE=$(basename "$SOURCE_IMAGE")
-BASE=${BASE%.xz}
-BASE=${BASE%.img}
-OUTPUT=${OUTPUT:-"${WORK_DIR}/${BASE}-usb-storage.img.xz"}
-case "$OUTPUT" in
-    *.img.xz) ;;
-    *) die "Output must end with .img.xz: $OUTPUT" ;;
+# The format is detected from the content (magic bytes, like file(1)), not
+# from the file name.
+hex_at() { od -An -tx1 -j "$2" -N "$3" "$1" 2>/dev/null | tr -d ' \n'; }
+FORMAT=""
+case "$(hex_at "$SOURCE_IMAGE" 0 6)" in
+    fd377a585a00) FORMAT=xz ;;
+    1f8b*)        FORMAT=gzip ;;
+    28b52ffd*)    FORMAT=zstd ;;
+    425a68*)      FORMAT=bzip2 ;;
+    504b0304*)    FORMAT=zip ;;
 esac
-# Uncompressed working copy, compressed into OUTPUT at the end.
-IMAGE="${OUTPUT%.xz}"
+# A raw disk image has an MBR (boot signature 55 aa at byte 510).
+[ -n "$FORMAT" ] || [ "$(hex_at "$SOURCE_IMAGE" 510 2)" != 55aa ] || FORMAT=raw
+[ -n "$FORMAT" ] || die "${SOURCE_IMAGE} is neither a disk image nor a supported compressed file (xz, gzip, zstd, bzip2, zip)."
+case "$FORMAT" in
+    raw) ;;
+    zip) command -v unzip >/dev/null || die "Missing tool: unzip (needed for ${SOURCE_IMAGE})" ;;
+    *)   command -v "$FORMAT" >/dev/null || die "Missing tool: ${FORMAT} (needed for ${SOURCE_IMAGE})" ;;
+esac
 
-log "Creating ${IMAGE}"
-case "$SOURCE_IMAGE" in
-    *.xz) xz -dc "$SOURCE_IMAGE" > "$IMAGE" ;;
-    *)    cp "$SOURCE_IMAGE" "$IMAGE" ;;
+BASE=$(basename "$SOURCE_IMAGE")
+for ext in .xz .gz .zst .bz2 .zip .img; do BASE=${BASE%"$ext"}; done
+case "$OUTPUT" in
+    "")       [ "$COMPRESS" -eq 1 ] && OUTPUT="${WORK_DIR}/${BASE}-usb-storage.img.xz" \
+                                    || OUTPUT="${WORK_DIR}/${BASE}-usb-storage.img" ;;
+    *.xz)     COMPRESS=1 ;;
+    *)        [ "$COMPRESS" -eq 0 ] || die "With -z the output must end with .xz: $OUTPUT" ;;
 esac
+[ "$COMPRESS" -eq 0 ] || command -v xz >/dev/null || die "Missing tool: xz (needed for -z, package xz-utils)"
+# Uncompressed working image; with -z compressed into OUTPUT at the end.
+IMAGE="${OUTPUT%.xz}"
+[ "$(cd "$(dirname "$IMAGE")" 2>/dev/null && pwd)/$(basename "$IMAGE")" != "$(cd "$(dirname "$SOURCE_IMAGE")" && pwd)/$(basename "$SOURCE_IMAGE")" ] \
+    || die "The output would overwrite the source image ${SOURCE_IMAGE}, use -o."
+
+log "Creating ${IMAGE} (source: ${FORMAT})"
+case "$FORMAT" in
+    raw) cp "$SOURCE_IMAGE" "$IMAGE" ;;
+    zip) unzip -p "$SOURCE_IMAGE" > "$IMAGE" ;;
+    *)   "$FORMAT" -dc "$SOURCE_IMAGE" > "$IMAGE" ;;
+esac
+[ "$(hex_at "$IMAGE" 510 2)" = 55aa ] || die "${SOURCE_IMAGE} does not contain a disk image (no partition table)."
 
 # --- 2. Partitions -----------------------------------------------------------
 
@@ -617,15 +645,21 @@ else
     fi
 fi
 
-# --- 5. Compress -------------------------------------------------------------
+# --- 5. Compress (optional) --------------------------------------------------
 
-log "Compressing to ${OUTPUT}"
-xz -T0 -6 -f -c "$IMAGE" > "${OUTPUT}.part"
-mv "${OUTPUT}.part" "$OUTPUT"
-rm -f "$IMAGE"
+if [ "$COMPRESS" -eq 1 ]; then
+    log "Compressing to ${OUTPUT}"
+    xz -T0 -6 -f -c "$IMAGE" > "${OUTPUT}.part"
+    mv "${OUTPUT}.part" "$OUTPUT"
+    rm -f "$IMAGE"
+    WRITE_CMD="xz -dc '${OUTPUT}' | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync"
+else
+    WRITE_CMD="sudo dd if='${OUTPUT}' of=/dev/sdX bs=4M status=progress conv=fsync"
+fi
 (cd "$(dirname "$OUTPUT")" && sha256sum "$(basename "$OUTPUT")" > "$(basename "$OUTPUT").sha256")
 
 log "Done: ${OUTPUT} ($(du -h "$OUTPUT" | cut -f1))"
-echo "Flash it with Raspberry Pi Imager -> 'Use custom' (or: xz -dc ... | dd) and boot the Pi."
+echo "Write it to the SD card: ${WRITE_CMD}"
+echo "(or Raspberry Pi Imager -> 'Use custom') and boot the Pi."
 echo "On first boot the root grows to ${ROOT_SIZE} and the rest of the card becomes USB storage."
 echo "Login: ssh ${USER_NAME}@${HOST_NAME}.local (password set with -K, default: usbpi)."

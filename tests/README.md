@@ -19,7 +19,7 @@ sudo apt install qemu-system-arm fdisk e2fsprogs mtools xz-utils curl openssl
 
 tests/qemu-layout-test.sh                     # build from the latest Lite image
 tests/qemu-layout-test.sh -i raspios.img.xz   # build from a local stock image
-tests/qemu-layout-test.sh -b work/x-usb-storage.img.xz   # test a built image
+tests/qemu-layout-test.sh -b work/x-usb-storage.img      # test a built image (.img or .img.xz)
 tests/qemu-layout-test.sh -c 16G              # emulated card size (power of 2)
 tests/qemu-layout-test.sh -m zero2            # Pi Zero 2 W (64-bit) image
 ```

@@ -15,7 +15,7 @@
 #
 #   tests/qemu-layout-test.sh                    # build from the latest Lite image
 #   tests/qemu-layout-test.sh -i raspios.img.xz  # build from a local stock image
-#   tests/qemu-layout-test.sh -b built.img.xz    # test an already built image
+#   tests/qemu-layout-test.sh -b built.img       # test an already built image (.img or .img.xz)
 #   tests/qemu-layout-test.sh -m zero2           # Pi Zero 2 W (arm64) image
 
 set -euo pipefail
@@ -31,7 +31,7 @@ MODEL="zero"
 
 usage() {
     cat <<EOF
-Usage: $0 [-m MODEL] [-i STOCK.img.xz | -b BUILT.img.xz] [-c CARD_SIZE] [-t SECONDS] [-w DIR]
+Usage: $0 [-m MODEL] [-i STOCK.img.xz | -b BUILT.img[.xz]] [-c CARD_SIZE] [-t SECONDS] [-w DIR]
 
   -m MODEL  zero (Pi Zero W, armhf, default) or zero2 (Pi Zero 2 W, arm64),
             passed to build-image.sh
@@ -101,7 +101,7 @@ trap cleanup EXIT
 
 if [ -z "$BUILT_IMAGE" ]; then
     log "Building image with build-image.sh"
-    BUILT_IMAGE="${WORK_DIR}/test-usb-storage.img.xz"
+    BUILT_IMAGE="${WORK_DIR}/test-usb-storage.img"
     args=(-m "$MODEL" -n -w "$WORK_DIR" -o "$BUILT_IMAGE")
     [ -n "$SOURCE_IMAGE" ] && args+=(-i "$SOURCE_IMAGE")
     "${REPO_DIR}/build-image.sh" "${args[@]}"
@@ -109,7 +109,10 @@ fi
 [ -f "$BUILT_IMAGE" ] || die "Image not found: $BUILT_IMAGE"
 
 log "Preparing emulated SD card (${CARD_SIZE})"
-xz -dc "$BUILT_IMAGE" > "$SD"
+case "$BUILT_IMAGE" in
+    *.xz) xz -dc "$BUILT_IMAGE" > "$SD" ;;
+    *)    cp "$BUILT_IMAGE" "$SD" ;;
+esac
 [ "$(stat -c %s "$SD")" -le "$CARD_BYTES" ] || die "Image is bigger than the card size ${CARD_SIZE}."
 
 # Field of partition N from 'sfdisk -d': "start=     1064960," (value in the

@@ -4,7 +4,8 @@ Turns a Raspberry Pi Zero W or Zero 2 W into a USB flash drive that you can also
 over Wi-Fi (Samba).
 
 `build-image.sh` takes an official Raspberry Pi OS Lite image, prepares it on
-your Linux PC and produces a ready-to-flash `.img.xz`. The rest of the setup
+your Linux PC and produces a ready-to-flash `.img` (or a small `.img.xz`
+with `-z`). The rest of the setup
 happens automatically on the Pi's first boot.
 
 - [Quick start](#quick-start)
@@ -24,12 +25,13 @@ sudo apt install curl xz-utils fdisk e2fsprogs mtools openssl
 
 git clone <this repo> && cd rpi-zero-w-usb
 ./build-image.sh -a pi-usb -p 'my-ap-password' -W 'MyWifi' -P 'my-wifi-password' -c CZ -O
-xz -dc work/*-usb-storage.img.xz | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
+sudo dd if=work/2026-10-06-raspios-trixie-armhf-lite-usb-storage.img of=/dev/sdX bs=4M status=progress conv=fsync
 ```
 
-The result is `work/<image>-usb-storage.img.xz` (about 600 MB) with a
-`.sha256` next to it. For a **Pi Zero 2 W** add `-m zero2` (64-bit image,
-see [Models](#models)). The Pi then looks like a USB flash drive with its own
+The result is `work/<image>-usb-storage.img` (about 2.7 GB) with a `.sha256`
+next to it. With `-z` it is compressed to `.img.xz` (about 600 MB, to copy
+or share it; compressing takes several minutes). For a **Pi Zero 2 W** add
+`-m zero2` (64-bit image, see [Models](#models)). The Pi then looks like a USB flash drive with its own
 Wi-Fi access point `pi-usb`: join it and copy files to `smb://192.168.4.1/usb`,
 or log in with `ssh usbpi@192.168.4.1`, password `usbpi`.
 
@@ -111,7 +113,9 @@ To build from a specific release, pass its URL with `-u`:
 ./build-image.sh -u https://downloads.raspberrypi.com/raspios_lite_armhf/images/raspios_lite_armhf-2026-10-06/2026-10-06-raspios-trixie-armhf-lite.img.xz
 ```
 
-Any URL to a `.img.xz` or `.img` works. If the server does not publish a
+Any URL to a Raspberry Pi OS image works, raw or compressed with xz, gzip,
+zstd, bzip2 or zip. The format is detected from the file content, not from
+its name. If the server does not publish a
 `.sha256` file, give the checksum with `-s <sha256>`, otherwise the script
 warns that the image is not verified. An image you already have locally can
 be used with `-i FILE` (optionally with `-s`).
@@ -128,7 +132,7 @@ Downloads are kept in `work/` and reused by later builds.
 |--------|---------|---------|
 | `-m MODEL` | `zero` = Pi Zero W (32-bit), `zero2` = Pi Zero 2 W (64-bit), see [Models](#models) | `zero` |
 | `-u URL` | download this image instead of the latest Lite for the model | latest Lite armhf / arm64 |
-| `-i FILE` | use a local image (`.img.xz` or `.img`) | |
+| `-i FILE` | use a local image (raw or compressed, as `-u`) | |
 | `-s HASH` | expected sha256 of the image | taken from `URL.sha256` |
 | `-r SIZE` | size of the system (root) partition, the rest of the card becomes the USB drive | `3G` |
 | `-U USER` | user name (with sudo) | `usbpi` |
@@ -141,7 +145,8 @@ Downloads are kept in `work/` and reused by later builds.
 | `-p PASS` | WPA2 password of the access point (8–63 characters) | |
 | `-c CC` | Wi-Fi country code (for `-W` and `-a`) | `CZ` |
 | `-O` | read-only system with a RAM overlay, so the Pi can be unplugged at any time | off |
-| `-o FILE` | output file (must end with `.img.xz`) | `work/<image>-usb-storage.img.xz` |
+| `-o FILE` | output file; a name ending with `.xz` implies `-z` | `work/<image>-usb-storage.img` (`.img.xz` with `-z`) |
+| `-z` | compress the output with xz (several minutes, about 4× smaller) | off |
 | `-w DIR` | work/download directory | `work/` |
 | `-n` | never install packages via chroot (see below) | |
 | `-h` | help | |
@@ -178,9 +183,10 @@ dnsmasq-base and overlayroot). There are two ways to get them:
 1. Write the image to the SD card, either
    - with `dd` (replace `/dev/sdX` with the SD card, check with `lsblk`,
      everything on it is overwritten):
-     `xz -dc work/*-usb-storage.img.xz | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync`,
+     `sudo dd if=work/<image>-usb-storage.img of=/dev/sdX bs=4M status=progress conv=fsync`
+     (with `-z`: `xz -dc work/<image>-usb-storage.img.xz | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync`),
    - or with Raspberry Pi Imager: choose *Raspberry Pi Zero W* (or *Zero 2 W*), then
-     *Choose OS → Use custom* and select the `.img.xz`. *OS customisation*
+     *Choose OS → Use custom* and select the `.img` or `.img.xz`. *OS customisation*
      is not needed; if you use it, its user, hostname, SSH and Wi-Fi settings
      replace those from `build-image.sh` (the Wi-Fi from `-W` stays as well).
 2. Put the card into the Pi and connect it to the computer with the
@@ -257,7 +263,7 @@ PC it only edits the image file (no mounting, no root):
   cannot work on the read-only overlay),
 - if `-r` is smaller than the stock root partition (2.1G), shrinks it
   offline; a bigger size is grown on the Pi (growing a mounted ext4 is safe),
-- compresses the result with xz.
+- with `-z`: compresses the result with xz.
 
 The USB drive is exported by `g_mass_storage` from `usb-share.service`
 (`/usr/local/sbin/usb-share-watch`).
