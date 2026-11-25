@@ -90,8 +90,9 @@ Usage: $0 [options]
 
   -W SSID   connect to this Wi-Fi network (needed on first boot to install
             the packages, unless they were installed via chroot)
-  -P PASS   password of the Wi-Fi network (8-63 characters, WPA2/WPA3
-            personal), required with -W; -P '' for an open network
+  -P PASS   password of the Wi-Fi network (8-63 characters), required with
+            -W; -P '' for an open network. WPA2 personal, also WPA2/WPA3
+            mixed networks; WPA3-only networks are not supported
   -X        the Wi-Fi network from -W is hidden (does not broadcast its name)
 
   -a SSID   run a Wi-Fi access point with this SSID (enabled after first-boot

@@ -140,7 +140,7 @@ Downloads are kept in `work/` and reused by later builds.
 | `-k FILE` | SSH public key for the user, e.g. `~/.ssh/id_ed25519.pub` | |
 | `-H NAME` | hostname, the Pi is reachable as `NAME.local` | `usbpi` |
 | `-W SSID` | Wi-Fi network to connect to | |
-| `-P PASS` | password of that Wi-Fi network (WPA2/WPA3 personal, 8–63 characters), required with `-W`; `-P ''` for an open network | |
+| `-P PASS` | password of that Wi-Fi network (8–63 characters), required with `-W`; `-P ''` for an open network. WPA2 personal, also WPA2/WPA3 mixed networks; WPA3-only networks are not supported | |
 | `-X` | the `-W` network is hidden (does not broadcast its name) | |
 | `-a SSID` | run a Wi-Fi access point with this name | off |
 | `-p PASS` | WPA2 password of the access point (8–63 characters) | |
