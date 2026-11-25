@@ -7,9 +7,11 @@
 #   docker/build.sh [build-image.sh options]
 #   docker/build.sh -a pi-usb -p 'secret123' -O
 #
-# The repository is mounted into the container, the result ends up in work/
-# as usual. Paths given to -i/-o/-w must be inside the repository, relative
-# to its root (e.g. -i work/my-image.img.xz).
+# The repository is mounted into the container at the same path as on the
+# host, so the result ends up in work/ as usual and the paths printed by the
+# build are the real ones. Paths given to -i/-o/-w/-k must be inside the
+# repository (absolute, or relative to the current directory when it is
+# inside the repository).
 #
 # Environment: CONTAINER_ENGINE (default: podman), IMAGE_NAME.
 
@@ -29,8 +31,9 @@ command -v "$ENGINE" >/dev/null || {
 echo "==> Preparing build container (${IMAGE_NAME})"
 "$ENGINE" build -q -t "$IMAGE_NAME" -f "${REPO_DIR}/docker/Containerfile" "${REPO_DIR}/docker" >/dev/null
 
-# SELinux hosts (Fedora, ...) need the volume relabelled; macOS does not.
-VOLUME="${REPO_DIR}:/work"
+# Same path inside the container as on the host. SELinux hosts (Fedora, ...)
+# need the volume relabelled; macOS does not.
+VOLUME="${REPO_DIR}:${REPO_DIR}"
 if [ "$(uname -s)" = Linux ] && command -v selinuxenabled >/dev/null && selinuxenabled; then
     VOLUME="${VOLUME}:Z"
 fi
@@ -44,6 +47,13 @@ if [ -t 0 ] && [ -t 1 ]; then TTY="-it"; fi
 # packages are installed on the Pi's first boot instead.
 # Rootless podman maps root in the container to your user, so the files in
 # work/ belong to you.
+# Keep the current directory when it is inside the repository, so relative
+# paths work as on the host.
+case "$PWD/" in
+    "$REPO_DIR"/*) RUN_DIR="$PWD" ;;
+    *)             RUN_DIR="$REPO_DIR" ;;
+esac
+
 exec "$ENGINE" run --rm "$TTY" \
-    -v "$VOLUME" -w /work \
-    "$IMAGE_NAME" ./build-image.sh -n "$@"
+    -v "$VOLUME" -w "$RUN_DIR" \
+    "$IMAGE_NAME" "${REPO_DIR}/build-image.sh" -n "$@"

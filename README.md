@@ -55,12 +55,13 @@ docker/build.sh -a pi-usb -p 'my-ap-password' -W 'MyWifi' -P 'my-wifi-password' 
 ```
 
 - The repository is mounted into the container and the result lands in
-  `work/` as usual. Paths for `-i`/`-o`/`-w` must be inside the repository,
-  relative to its root, e.g. `docker/build.sh -i work/my-image.img.xz`.
+  `work/` as usual (at the same path as on the host, so the paths the build
+  prints are the real ones). Paths for `-i`/`-o`/`-w`/`-k` must be inside the
+  repository, e.g. `docker/build.sh -i work/my-image.img.xz`.
 - Packages are always installed on the Pi's first boot (`-n`), the chroot
   does not work in a container, so give the Wi-Fi network with `-W`/`-P`.
-- `-k` (SSH key) must point inside the repository too, e.g. copy the key to
-  `work/` first: `cp ~/.ssh/id_ed25519.pub work/ && docker/build.sh -k work/id_ed25519.pub ...`.
+- For `-k` (SSH key) copy the key into the repository first:
+  `cp ~/.ssh/id_ed25519.pub work/ && docker/build.sh -k work/id_ed25519.pub ...`.
 - `CONTAINER_ENGINE=docker docker/build.sh ...` uses Docker instead.
 
 ## Models
