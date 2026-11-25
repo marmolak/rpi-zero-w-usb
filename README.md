@@ -218,7 +218,7 @@ Repository layout:
 | `rootfs/usr/local/sbin/usb-storage-overlay` | turns the read-only overlay on/off |
 | `rootfs/etc/usb-storage.conf` | settings on the Pi |
 | `tests/qemu-layout-test.sh` | boots the image in QEMU and checks the SD card layout, see [tests/README.md](tests/README.md) |
-| `rpi-usb.sh` | the original script (legacy, see below) |
+| `inplace/` | the previous version, run directly on the Pi (deprecated), see [inplace/README.md](inplace/README.md) |
 
 ## Troubleshooting
 
@@ -240,11 +240,13 @@ nmcli connection show                   # Wi-Fi / access point
 - **The computer does not see the drive:** use the data port and a data
   cable (some cables only charge).
 
-## rpi-usb.sh (legacy)
+## Previous version (deprecated)
 
-The original script, run on the Pi itself; it stores the disk as an image
-file on the root filesystem. Written for older Raspberry Pi OS releases
-(on Trixie it writes to the wrong `config.txt` and `pip3 install` is refused).
+The original script that is run directly on the Pi lives in
+[`inplace/`](inplace/README.md). It is deprecated and replaced by
+`build-image.sh`.
+
+## FAQ
 
 Q: Why plain bash?
 
