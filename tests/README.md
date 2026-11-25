@@ -2,18 +2,26 @@
 
 ## qemu-layout-test.sh: SD card layout in an emulated Pi Zero
 
-Builds an image with `build-image.sh`, boots it in QEMU (machine `raspi0`,
-Raspberry Pi Zero) and checks what the first-boot setup did to the card.
+Builds an image with `build-image.sh`, boots it in QEMU and checks what the
+first-boot setup did to the card. QEMU has no Pi Zero W / Zero 2 W machine,
+the closest ones are used:
+
+| `-m` | Board | QEMU machine |
+|------|-------|--------------|
+| `zero` (default) | Pi Zero W, armhf | `qemu-system-arm -M raspi0` (Pi Zero, BCM2835) |
+| `zero2` | Pi Zero 2 W, arm64 | `qemu-system-aarch64 -M raspi3ap` (Pi 3A+, BCM2837, 512 MB like the Zero 2 W) |
+
 Runs as a normal user, no root needed.
 
 ```sh
 # Debian/Ubuntu
-sudo apt install qemu-system-arm fdisk e2fsprogs mtools xz-utils curl
+sudo apt install qemu-system-arm fdisk e2fsprogs mtools xz-utils curl openssl
 
 tests/qemu-layout-test.sh                     # build from the latest Lite image
 tests/qemu-layout-test.sh -i raspios.img.xz   # build from a local stock image
 tests/qemu-layout-test.sh -b work/x-usb-storage.img.xz   # test a built image
 tests/qemu-layout-test.sh -c 16G              # emulated card size (power of 2)
+tests/qemu-layout-test.sh -m zero2            # Pi Zero 2 W (64-bit) image
 ```
 
 Takes about 10–15 minutes (the emulated ARMv6 is slow). The output ends with
@@ -43,7 +51,7 @@ prompt shows the hostname.
 
 ### What it does not check
 
-QEMU does not emulate these, test them on a real Pi Zero W:
+QEMU does not emulate these, test them on a real Pi Zero W / Zero 2 W:
 
 - USB gadget mode (`g_mass_storage`, the PC seeing the drive),
 - Wi-Fi and the access point,
@@ -59,7 +67,7 @@ the real image:
 |--------|-----|
 | `PACKAGES=""` in `/etc/usb-storage.conf` | no network, the setup would retry apt for minutes |
 | drop-in for `usb-storage-setup.service`: output to the console, `sync` at the end | the test follows the setup on the serial console |
-| `bcm2708-rpi-zero.dtb` instead of `bcm2708-rpi-zero-w.dtb` | on the Zero W the PL011 UART is used by Bluetooth, the console would stay silent |
+| `bcm2708-rpi-zero.dtb` instead of `bcm2708-rpi-zero-w.dtb` (`-m zero`), `bcm2710-rpi-cm3.dtb` instead of `bcm2710-rpi-zero-2-w.dtb` (`-m zero2`) | on the Zero W / Zero 2 W the PL011 UART is used by Bluetooth, and the mini UART does not work in QEMU, the console would stay silent |
 | `initcall_blacklist=bcm2835_power_driver_init,...` | QEMU does not emulate the power domain block, the driver crashes the kernel |
 | kernel, initramfs and device tree passed to QEMU directly | QEMU does not run the Raspberry Pi firmware, `config.txt`/`cmdline.txt` are not used |
 | card truncated to a power of two | QEMU requires it for SD cards |
@@ -72,6 +80,12 @@ To look around in the emulated Pi yourself, after a test run:
 cd tests/work
 qemu-system-arm -M raspi0 -kernel kernel.img -initrd initramfs \
   -dtb bcm2708-rpi-zero.dtb -drive file=sd.img,if=sd,format=raw \
+  -append "console=ttyAMA0,115200 initcall_blacklist=bcm2835_power_driver_init,bcm2835_pm_driver_init root=/dev/mmcblk0p2 rootwait" \
+  -nographic -snapshot
+
+# -m zero2
+qemu-system-aarch64 -M raspi3ap -kernel kernel8.img -initrd initramfs8 \
+  -dtb bcm2710-rpi-cm3.dtb -drive file=sd.img,if=sd,format=raw \
   -append "console=ttyAMA0,115200 initcall_blacklist=bcm2835_power_driver_init,bcm2835_pm_driver_init root=/dev/mmcblk0p2 rootwait" \
   -nographic -snapshot
 ```

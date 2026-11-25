@@ -1,6 +1,6 @@
 # rpi-zero-w-usb
 
-Turns a Raspberry Pi Zero W into a USB flash drive that you can also fill
+Turns a Raspberry Pi Zero W or Zero 2 W into a USB flash drive that you can also fill
 over Wi-Fi (Samba).
 
 `build-image.sh` takes an official Raspberry Pi OS Lite image, prepares it on
@@ -9,6 +9,7 @@ happens automatically on the Pi's first boot.
 
 - [Quick start](#quick-start)
 - [Where the images come from](#where-the-images-come-from)
+- [Models](#models)
 - [Options](#options)
 - [Flashing and first boot](#flashing-and-first-boot)
 - [Using the device](#using-the-device)
@@ -27,7 +28,8 @@ xz -dc work/*-usb-storage.img.xz | sudo dd of=/dev/sdX bs=4M status=progress con
 ```
 
 The result is `work/<image>-usb-storage.img.xz` (about 600 MB) with a
-`.sha256` next to it. The Pi then looks like a USB flash drive with its own
+`.sha256` next to it. For a **Pi Zero 2 W** add `-m zero2` (64-bit image,
+see [Models](#models)). The Pi then looks like a USB flash drive with its own
 Wi-Fi access point `pi-usb`: join it and copy files to `smb://192.168.4.1/usb`,
 or log in with `ssh usbpi@192.168.4.1`, password `usbpi`.
 
@@ -61,24 +63,46 @@ docker/build.sh -a pi-usb -p 'my-ap-password' -W 'MyWifi' -P 'my-wifi-password' 
   `work/` first: `cp ~/.ssh/id_ed25519.pub work/ && docker/build.sh -k work/id_ed25519.pub ...`.
 - `CONTAINER_ENGINE=docker docker/build.sh ...` uses Docker instead.
 
+## Models
+
+| `-m` | Board | Image | CPU |
+|------|-------|-------|-----|
+| `zero` (default) | Raspberry Pi Zero W | Lite 32-bit (armhf) | ARMv6, single core |
+| `zero2` | Raspberry Pi Zero 2 W | Lite 64-bit (arm64) | Cortex-A53, 4 cores |
+
+```sh
+./build-image.sh -m zero2 -a pi-usb -p 'my-ap-password' -W 'MyWifi' -P 'my-wifi-password' -O
+```
+
+Everything else (partitions, USB gadget, Wi-Fi, access point, overlay) is the
+same for both. The data micro-USB port is the one marked *USB* on both
+boards.
+
+- A 64-bit image does not boot on the Zero W (ARMv6), the script refuses to
+  build it with `-m zero`.
+- The 32-bit image also boots on the Zero 2 W, so a `-m zero` image works on
+  both boards; `-m zero2` is faster on the Zero 2 W.
+
 ## Where the images come from
 
-By default the script downloads the **latest Raspberry Pi OS Lite (32-bit)**
-from the official Raspberry Pi server:
+By default the script downloads the **latest Raspberry Pi OS Lite** for the
+model from the official Raspberry Pi server:
 
 | What | URL |
 |------|-----|
-| Latest Lite 32-bit (default) | <https://downloads.raspberrypi.com/raspios_lite_armhf_latest> (redirects to the newest image) |
+| Latest Lite 32-bit (`-m zero`, default) | <https://downloads.raspberrypi.com/raspios_lite_armhf_latest> (redirects to the newest image) |
+| Latest Lite 64-bit (`-m zero2`) | <https://downloads.raspberrypi.com/raspios_lite_arm64_latest> |
 | All Lite 32-bit releases | <https://downloads.raspberrypi.com/raspios_lite_armhf/images/> |
+| All Lite 64-bit releases | <https://downloads.raspberrypi.com/raspios_lite_arm64/images/> |
 | Overview of all Raspberry Pi OS variants | <https://www.raspberrypi.com/software/operating-systems/> |
 
 Every image on the server has a `<image>.sha256` file next to it; the script
 downloads it and verifies the image automatically.
 
-Use **Lite 32-bit (armhf)**. The Pi Zero W has an ARMv6 CPU, so 64-bit
-(arm64) images do not boot on it, and the Desktop variants are much bigger and
-not needed for a USB stick. The script is written and tested for the Trixie
-based release (`2026-10-06-raspios-trixie-armhf-lite`).
+Use the **Lite** variant, the Desktop variants are much bigger and not needed
+for a USB stick. The script is written and tested for the Trixie based
+release `2026-10-06` (`raspios-trixie-armhf-lite` and
+`raspios-trixie-arm64-lite`).
 
 To build from a specific release, pass its URL with `-u`:
 
@@ -101,7 +125,8 @@ Downloads are kept in `work/` and reused by later builds.
 
 | Option | Meaning | Default |
 |--------|---------|---------|
-| `-u URL` | download this image instead of the latest Lite 32-bit | latest Lite armhf |
+| `-m MODEL` | `zero` = Pi Zero W (32-bit), `zero2` = Pi Zero 2 W (64-bit), see [Models](#models) | `zero` |
+| `-u URL` | download this image instead of the latest Lite for the model | latest Lite armhf / arm64 |
 | `-i FILE` | use a local image (`.img.xz` or `.img`) | |
 | `-s HASH` | expected sha256 of the image | taken from `URL.sha256` |
 | `-r SIZE` | size of the system (root) partition, the rest of the card becomes the USB drive | `3G` |
@@ -141,7 +166,7 @@ dnsmasq-base and overlayroot). There are two ways to get them:
 
 - **On the Pi on first boot (default).** Needs internet on the first boot, so
   give the Wi-Fi network with `-W`/`-P` (or set it up in Raspberry Pi
-  Imager). Takes a while on a Zero W.
+  Imager). Takes a while on a Zero W, the Zero 2 W is faster.
 - **In the image on the PC.** Run the script with `sudo` and have qemu
   installed (`sudo apt install qemu-user-static binfmt-support`); the packages
   are then installed in a chroot during the build and the first boot needs
@@ -153,7 +178,7 @@ dnsmasq-base and overlayroot). There are two ways to get them:
    - with `dd` (replace `/dev/sdX` with the SD card, check with `lsblk`,
      everything on it is overwritten):
      `xz -dc work/*-usb-storage.img.xz | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync`,
-   - or with Raspberry Pi Imager: choose *Raspberry Pi Zero W*, then
+   - or with Raspberry Pi Imager: choose *Raspberry Pi Zero W* (or *Zero 2 W*), then
      *Choose OS → Use custom* and select the `.img.xz`. *OS customisation*
      is not needed; if you use it, its user, hostname, SSH and Wi-Fi settings
      replace those from `build-image.sh` (the Wi-Fi from `-W` stays as well).

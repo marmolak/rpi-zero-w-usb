@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 #
-# Build a Raspberry Pi OS (Trixie, armhf Lite) image that turns a Pi Zero W
-# into a USB mass storage device.
+# Build a Raspberry Pi OS (Trixie, Lite) image that turns a Pi Zero W (armhf)
+# or a Pi Zero 2 W (arm64, -m zero2) into a USB mass storage device.
 #
 # Everything is done offline on a Linux PC, directly on the image file
 # (debugfs for ext4, mtools for FAT), so no mounting and no root is needed:
-#   1. download the latest Raspberry Pi OS Lite (armhf) and verify its sha256
+#   1. download the latest Raspberry Pi OS Lite (armhf or arm64) and verify
+#      its sha256
 #   2. disable the first-boot auto-resize (the root partition would otherwise
 #      take the whole SD card)
 #   3. install the USB storage setup (dwc2 overlay, services, scripts), the
@@ -26,11 +27,15 @@
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-LATEST_URL="https://downloads.raspberrypi.com/raspios_lite_armhf_latest"
+# Latest Lite image per architecture: the Pi Zero W (ARMv6) only runs armhf,
+# the Pi Zero 2 W (Cortex-A53) runs arm64.
+LATEST_URL_ARMHF="https://downloads.raspberrypi.com/raspios_lite_armhf_latest"
+LATEST_URL_ARM64="https://downloads.raspberrypi.com/raspios_lite_arm64_latest"
 # Packages the Pi needs. Installed into the image via chroot if run as root
-# with qemu-arm binfmt available, otherwise on first boot (needs network).
+# with qemu-arm/qemu-aarch64 binfmt available, otherwise on first boot (needs network).
 PACKAGES="samba python3-watchdog dosfstools"
 
+MODEL="zero"
 ROOT_SIZE="3G"
 WORK_DIR="${SCRIPT_DIR}/work"
 OUTPUT=""
@@ -54,11 +59,14 @@ usage() {
     cat <<EOF
 Usage: $0 [options]
 
+  -m MODEL  zero  = Raspberry Pi Zero W, 32-bit image (default)
+            zero2 = Raspberry Pi Zero 2 W, 64-bit image
   -r SIZE   size of the root partition, applied on first boot (default:
             ${ROOT_SIZE}); the rest of the SD card becomes USB storage
   -o FILE   output image (default: WORK_DIR/<name>-usb-storage.img.xz)
   -u URL    download this Raspberry Pi OS image (.img.xz or .img) instead of
-            the latest Lite armhf (default: ${LATEST_URL})
+            the latest Lite for the model (zero: ${LATEST_URL_ARMHF},
+            zero2: ${LATEST_URL_ARM64})
   -s HASH   expected sha256 of the downloaded/local image; without it the
             checksum is taken from URL.sha256 (if the server provides one)
   -i FILE   use a local Raspberry Pi OS image (.img.xz or .img)
@@ -90,8 +98,9 @@ EOF
     exit "${1:-0}"
 }
 
-while getopts "r:o:u:s:i:w:nU:K:k:H:W:P:a:p:c:Oh" opt; do
+while getopts "m:r:o:u:s:i:w:nU:K:k:H:W:P:a:p:c:Oh" opt; do
     case "$opt" in
+        m) MODEL="$OPTARG" ;;
         r) ROOT_SIZE="$OPTARG" ;;
         o) OUTPUT="$OPTARG" ;;
         u) SOURCE_URL="$OPTARG" ;;
@@ -117,6 +126,11 @@ done
 log() { echo -e "\n==> $*"; }
 die() { echo "ERROR: $*" >&2; exit 1; }
 
+case "$MODEL" in
+    zero|zerow|zero-w)    MODEL=zero;  MODEL_NAME="Raspberry Pi Zero W";   LATEST_URL="$LATEST_URL_ARMHF" ;;
+    zero2|zero2w|zero2-w) MODEL=zero2; MODEL_NAME="Raspberry Pi Zero 2 W"; LATEST_URL="$LATEST_URL_ARM64" ;;
+    *) die "Unknown model '${MODEL}', use -m zero or -m zero2." ;;
+esac
 [ -z "$SOURCE_URL" ] || [ -z "$SOURCE_IMAGE" ] || die "Use either -u URL or -i FILE, not both."
 if [ -n "$SOURCE_SHA256" ]; then
     SOURCE_SHA256=$(tr 'A-F' 'a-f' <<< "$SOURCE_SHA256")
@@ -162,11 +176,10 @@ if [ "$OVERLAY" -eq 1 ]; then
     PACKAGES="$PACKAGES overlayroot"
 fi
 
-# The chroot needs root, loop devices and qemu-arm registered with the F flag.
-if [ "$USE_CHROOT" -eq 1 ]; then
-    if [ "$(id -u)" -ne 0 ] || ! grep -qs '^flags:.*F' /proc/sys/fs/binfmt_misc/qemu-arm; then
-        USE_CHROOT=0
-    fi
+# The chroot needs root and loop devices; qemu binfmt is checked once the
+# image architecture is known.
+if [ "$USE_CHROOT" -eq 1 ] && [ "$(id -u)" -ne 0 ]; then
+    USE_CHROOT=0
 fi
 
 for cmd in curl sha256sum xz sfdisk e2fsck resize2fs debugfs mcopy mtype truncate numfmt openssl; do
@@ -257,6 +270,28 @@ FAT="${IMAGE}@@$((P1_START * 512))"
 
 log "Checking root filesystem"
 e2fsck -fp "$EXT" || [ $? -le 1 ] || die "e2fsck failed."
+
+# Image architecture from the ELF header of bash (e_machine at byte 18).
+debugfs -R "dump /usr/bin/bash ${TMP}/bash" "$EXT" 2>/dev/null
+case "$(od -An -tx1 -j18 -N1 "${TMP}/bash" 2>/dev/null | tr -d ' ')" in
+    28) ARCH=armhf; QEMU_BINFMT=qemu-arm ;;
+    b7) ARCH=arm64; QEMU_BINFMT=qemu-aarch64 ;;
+    *)  die "Unknown architecture of the image, not a Raspberry Pi OS image?" ;;
+esac
+rm -f "${TMP}/bash"
+echo "Image architecture: ${ARCH}, model: ${MODEL_NAME}"
+if [ "$MODEL" = zero ] && [ "$ARCH" = arm64 ]; then
+    die "A 64-bit (arm64) image does not boot on the ${MODEL_NAME} (ARMv6), use an armhf image or -m zero2."
+fi
+
+# The chroot runs the image's binaries via qemu-user (binfmt with the F flag)
+# or natively on an ARM host.
+if [ "$USE_CHROOT" -eq 1 ]; then
+    case "$ARCH:$(uname -m)" in
+        armhf:armv7l|armhf:aarch64|arm64:aarch64) ;;
+        *) grep -qs '^flags:.*F' "/proc/sys/fs/binfmt_misc/${QEMU_BINFMT}" || USE_CHROOT=0 ;;
+    esac
+fi
 
 # A root smaller than the stock one is shrunk here, offline (shrinking a
 # mounted ext4 is not possible). A bigger one is grown on first boot.
@@ -539,7 +574,7 @@ ext_flush
 log "Checking filesystem"
 e2fsck -fn "$EXT" >/dev/null || die "Root filesystem check failed after editing."
 
-# --- 4. Packages (optional, needs root + qemu-arm binfmt) --------------------
+# --- 4. Packages (optional, needs root + qemu-user binfmt) -------------------
 
 if [ "$USE_CHROOT" -eq 1 ]; then
     log "Installing packages in chroot: ${PACKAGES}"

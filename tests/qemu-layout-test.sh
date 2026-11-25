@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# Boots an image built by build-image.sh in QEMU (machine raspi0 = Pi Zero)
-# and checks the SD card layout created by the first-boot setup:
+# Boots an image built by build-image.sh in QEMU (machine raspi0 = Pi Zero,
+# or raspi3ap = Pi 3A+ for the Pi Zero 2 W, same BCM2837 SoC) and checks the SD card layout created by the first-boot setup:
 #
 #   p1 boot unchanged, p2 root grown to ROOT_SIZE, p3 FAT32 'USBDISK' in the
 #   rest of the card, ext4 consistent, fstab entry, setup marked done, and on
@@ -16,6 +16,7 @@
 #   tests/qemu-layout-test.sh                    # build from the latest Lite image
 #   tests/qemu-layout-test.sh -i raspios.img.xz  # build from a local stock image
 #   tests/qemu-layout-test.sh -b built.img.xz    # test an already built image
+#   tests/qemu-layout-test.sh -m zero2           # Pi Zero 2 W (arm64) image
 
 set -euo pipefail
 
@@ -26,12 +27,14 @@ CARD_SIZE="8G"
 BOOT_TIMEOUT=1800
 SOURCE_IMAGE=""
 BUILT_IMAGE=""
-QEMU="${QEMU:-qemu-system-arm}"
+MODEL="zero"
 
 usage() {
     cat <<EOF
-Usage: $0 [-i STOCK.img.xz | -b BUILT.img.xz] [-c CARD_SIZE] [-t SECONDS] [-w DIR]
+Usage: $0 [-m MODEL] [-i STOCK.img.xz | -b BUILT.img.xz] [-c CARD_SIZE] [-t SECONDS] [-w DIR]
 
+  -m MODEL  zero (Pi Zero W, armhf, default) or zero2 (Pi Zero 2 W, arm64),
+            passed to build-image.sh
   -i FILE   build the test image from this stock Raspberry Pi OS image
             (default: build-image.sh downloads the latest Lite armhf)
   -b FILE   skip the build, test this image made by build-image.sh
@@ -39,13 +42,15 @@ Usage: $0 [-i STOCK.img.xz | -b BUILT.img.xz] [-c CARD_SIZE] [-t SECONDS] [-w DI
   -t SEC    timeout for each boot (default: ${BOOT_TIMEOUT})
   -w DIR    work directory (default: ${WORK_DIR})
 
-Environment: QEMU (default: qemu-system-arm), QEMU_ARGS (extra arguments).
+Environment: QEMU (default: qemu-system-arm, with -m zero2
+qemu-system-aarch64), QEMU_ARGS (extra arguments).
 EOF
     exit "${1:-0}"
 }
 
-while getopts "i:b:c:t:w:h" opt; do
+while getopts "m:i:b:c:t:w:h" opt; do
     case "$opt" in
+        m) MODEL="$OPTARG" ;;
         i) SOURCE_IMAGE="$OPTARG" ;;
         b) BUILT_IMAGE="$OPTARG" ;;
         c) CARD_SIZE="$OPTARG" ;;
@@ -59,10 +64,24 @@ done
 log()  { echo -e "\n==> $*"; }
 die()  { echo "ERROR: $*" >&2; exit 2; }
 
+# QEMU does not run the Pi firmware, so kernel, initramfs and device tree are
+# passed directly. The device trees used have the PL011 UART free for the
+# console (on the Zero W / Zero 2 W trees it belongs to Bluetooth, and the
+# mini UART does not work in QEMU).
+case "$MODEL" in
+    zero|zerow|zero-w)
+        MODEL=zero; QEMU="${QEMU:-qemu-system-arm}"; MACHINE=raspi0
+        KERNEL=kernel.img; INITRD=initramfs; DTB=bcm2708-rpi-zero.dtb; UART=0x20201000 ;;
+    zero2|zero2w|zero2-w)
+        MODEL=zero2; QEMU="${QEMU:-qemu-system-aarch64}"; MACHINE=raspi3ap
+        KERNEL=kernel8.img; INITRD=initramfs8; DTB=bcm2710-rpi-cm3.dtb; UART=0x3f201000 ;;
+    *) die "Unknown model '${MODEL}', use -m zero or -m zero2." ;;
+esac
+
 for cmd in "$QEMU" sfdisk debugfs e2fsck mcopy minfo xz truncate numfmt; do
     command -v "$cmd" >/dev/null || die "Missing tool: $cmd (packages: qemu-system-arm fdisk e2fsprogs mtools xz-utils)"
 done
-"$QEMU" -M help | grep -q '^raspi0 ' || die "${QEMU} does not support the raspi0 machine (QEMU >= 6.2 needed)."
+"$QEMU" -M help | grep -q "^${MACHINE} " || die "${QEMU} does not support the ${MACHINE} machine (QEMU >= 6.2 needed)."
 
 CARD_BYTES=$(numfmt --from=iec "$CARD_SIZE")
 [ $((CARD_BYTES & (CARD_BYTES - 1))) -eq 0 ] || die "Card size must be a power of two (QEMU SD card limitation)."
@@ -83,7 +102,7 @@ trap cleanup EXIT
 if [ -z "$BUILT_IMAGE" ]; then
     log "Building image with build-image.sh"
     BUILT_IMAGE="${WORK_DIR}/test-usb-storage.img.xz"
-    args=(-n -w "$WORK_DIR" -o "$BUILT_IMAGE")
+    args=(-m "$MODEL" -n -w "$WORK_DIR" -o "$BUILT_IMAGE")
     [ -n "$SOURCE_IMAGE" ] && args+=(-i "$SOURCE_IMAGE")
     "${REPO_DIR}/build-image.sh" "${args[@]}"
 fi
@@ -112,7 +131,7 @@ FAT="${SD}@@$((P1_START * 512))"
 [ -z "$(part_field 3 start)" ] || die "The image already has a third partition."
 
 # Kernel, initramfs and device tree, QEMU does not run the Pi firmware.
-for f in kernel.img initramfs bcm2708-rpi-zero.dtb cmdline.txt; do
+for f in "$KERNEL" "$INITRD" "$DTB" cmdline.txt; do
     mcopy -n -i "$FAT" "::/$f" "${WORK_DIR}/$f"
 done
 ROOT_PARTUUID=$(grep -o 'root=PARTUUID=[^ ]*' "${WORK_DIR}/cmdline.txt" | cut -d= -f3)
@@ -153,10 +172,9 @@ truncate -s "$CARD_BYTES" "$SD"
 
 # --- Boot --------------------------------------------------------------------
 
-# Zero (not Zero W) device tree: on the Zero W the PL011 UART belongs to
-# Bluetooth and the console stays silent. bcm2835_power is not emulated by
-# QEMU and crashes the kernel, so it is skipped.
-APPEND="earlycon=pl011,mmio32,0x20201000 console=ttyAMA0,115200 \
+# bcm2835_power is not emulated by QEMU and crashes the kernel, so it is
+# skipped.
+APPEND="earlycon=pl011,mmio32,${UART} console=ttyAMA0,115200 \
 initcall_blacklist=bcm2835_power_driver_init,bcm2835_pm_driver_init \
 root=PARTUUID=${ROOT_PARTUUID} rootfstype=ext4 fsck.repair=yes rootwait"
 
@@ -167,8 +185,8 @@ boot() {
     shift 3
     rm -f "$log_file"
     # shellcheck disable=SC2086
-    "$QEMU" -M raspi0 -kernel "${WORK_DIR}/kernel.img" -initrd "${WORK_DIR}/initramfs" \
-        -dtb "${WORK_DIR}/bcm2708-rpi-zero.dtb" -drive "file=${SD},if=sd,format=raw" \
+    "$QEMU" -M "$MACHINE" -kernel "${WORK_DIR}/${KERNEL}" -initrd "${WORK_DIR}/${INITRD}" \
+        -dtb "${WORK_DIR}/${DTB}" -drive "file=${SD},if=sd,format=raw" \
         -append "$APPEND" -display none -serial "file:${log_file}" -monitor none \
         "$@" ${QEMU_ARGS:-} &
     QEMU_PID=$!
