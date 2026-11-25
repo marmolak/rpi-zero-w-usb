@@ -8,18 +8,20 @@
 #   1. download the latest Raspberry Pi OS Lite (armhf) and verify its sha256
 #   2. disable the first-boot auto-resize (the root partition would otherwise
 #      take the whole SD card)
-#   3. install the USB storage setup (dwc2 overlay, services, scripts) and
-#      optionally a Wi-Fi access point and a read-only root overlay
+#   3. install the USB storage setup (dwc2 overlay, services, scripts), the
+#      user, hostname, SSH and Wi-Fi client, and optionally a Wi-Fi access
+#      point and a read-only root overlay
 #   4. optionally preinstall packages in a qemu chroot (needs root)
 #   5. compress the result to .img.xz (small, Imager flashes it directly)
 #
-# On first boot the Pi grows the root partition to a fixed size (default 8G)
+# On first boot the Pi grows the root partition to a fixed size (default 3G)
 # and creates a separate FAT32 partition (p3) in the rest of the card, which
 # it exports via g_mass_storage. Growing ext4 and appending a partition are
 # both safe on a running system, only shrinking is not.
 #
-# Flash the resulting .img with Raspberry Pi Imager ("Use custom"); OS
-# customisation (user, Wi-Fi, SSH) keeps working.
+# The result can be written with dd, it needs no Raspberry Pi Imager
+# customisation (default user usbpi/usbpi, SSH on). Imager ("Use custom") with
+# OS customisation works too and replaces the user/hostname/SSH settings.
 
 set -euo pipefail
 
@@ -39,6 +41,12 @@ USE_CHROOT=1
 AP_SSID=""
 AP_PASSWORD=""
 AP_ADDRESS="192.168.4.1/24"
+WIFI_SSID=""
+WIFI_PASSWORD=""
+USER_NAME="usbpi"
+USER_PASSWORD="usbpi"
+SSH_KEY_FILE=""
+HOST_NAME="usbpi"
 WIFI_COUNTRY="CZ"
 OVERLAY=0
 
@@ -58,6 +66,18 @@ Usage: $0 [options]
   -n        do not install packages via chroot, install them on first boot
             (the chroot needs root and qemu-user-static)
 
+  -U USER   user name (default: ${USER_NAME}), with sudo
+  -K PASS   password of the user (default: ${USER_PASSWORD}); only its hash is
+            stored in the image
+  -k FILE   SSH public key file for the user (e.g. ~/.ssh/id_ed25519.pub)
+  -H NAME   hostname (default: ${HOST_NAME}, reachable as NAME.local)
+            SSH is always enabled, with password login.
+
+  -W SSID   connect to this Wi-Fi network (needed on first boot to install
+            the packages, unless they were installed via chroot)
+  -P PASS   password of the Wi-Fi network (8-63 characters, WPA2/WPA3
+            personal); omit for an open network
+
   -a SSID   run a Wi-Fi access point with this SSID (enabled after first-boot
             setup; Samba is then reachable at ${AP_ADDRESS%/*})
   -p PASS   WPA2 password of the access point (8-63 characters)
@@ -70,7 +90,7 @@ EOF
     exit "${1:-0}"
 }
 
-while getopts "r:o:u:s:i:w:na:p:c:Oh" opt; do
+while getopts "r:o:u:s:i:w:nU:K:k:H:W:P:a:p:c:Oh" opt; do
     case "$opt" in
         r) ROOT_SIZE="$OPTARG" ;;
         o) OUTPUT="$OPTARG" ;;
@@ -79,6 +99,12 @@ while getopts "r:o:u:s:i:w:na:p:c:Oh" opt; do
         i) SOURCE_IMAGE="$OPTARG" ;;
         w) WORK_DIR="$OPTARG" ;;
         n) USE_CHROOT=0 ;;
+        U) USER_NAME="$OPTARG" ;;
+        K) USER_PASSWORD="$OPTARG" ;;
+        k) SSH_KEY_FILE="$OPTARG" ;;
+        H) HOST_NAME="$OPTARG" ;;
+        W) WIFI_SSID="$OPTARG" ;;
+        P) WIFI_PASSWORD="$OPTARG" ;;
         a) AP_SSID="$OPTARG" ;;
         p) AP_PASSWORD="$OPTARG" ;;
         c) WIFI_COUNTRY="$OPTARG" ;;
@@ -97,13 +123,38 @@ if [ -n "$SOURCE_SHA256" ]; then
     [[ "$SOURCE_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "Invalid sha256: $SOURCE_SHA256"
 fi
 
+# Same rules as the Raspberry Pi OS first-boot user dialog.
+[[ "$USER_NAME" =~ ^[a-z][a-z0-9-]{0,31}$ ]] && [ "$USER_NAME" != root ] \
+    || die "Invalid user name '${USER_NAME}': lower-case letters, digits and hyphens, starting with a letter."
+[ -n "$USER_PASSWORD" ] || die "The user password (-K) must not be empty."
+[[ "$HOST_NAME" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] \
+    || die "Invalid hostname '${HOST_NAME}': letters, digits and hyphens."
+SSH_KEY=""
+if [ -n "$SSH_KEY_FILE" ]; then
+    [ -f "$SSH_KEY_FILE" ] || die "SSH key file not found: $SSH_KEY_FILE"
+    SSH_KEY=$(grep -m1 -E '^(ssh-|ecdsa-|sk-)' "$SSH_KEY_FILE") || die "No SSH public key in $SSH_KEY_FILE"
+fi
+
+case "$USER_PASSWORD$WIFI_SSID$WIFI_PASSWORD$AP_SSID$AP_PASSWORD" in
+    *$'\n'*) die "Passwords and SSIDs must not contain newlines." ;;
+esac
+if [ -n "$WIFI_SSID$AP_SSID" ]; then
+    [[ "$WIFI_COUNTRY" =~ ^[A-Z]{2}$ ]] || die "Invalid country code: $WIFI_COUNTRY"
+fi
+[ -n "$WIFI_SSID" ] || [ -z "$WIFI_PASSWORD" ] || die "-P needs -W SSID."
+if [ -n "$WIFI_SSID" ]; then
+    [ ${#WIFI_SSID} -le 32 ] || die "Wi-Fi SSID is longer than 32 characters."
+    if [ -n "$WIFI_PASSWORD" ]; then
+        [ ${#WIFI_PASSWORD} -ge 8 ] && [ ${#WIFI_PASSWORD} -le 63 ] || die "Wi-Fi password (-P) must have 8-63 characters."
+    fi
+fi
+
 AP_ENABLE=0
+[ -n "$AP_SSID" ] || [ -z "$AP_PASSWORD" ] || die "-p needs -a SSID."
 if [ -n "$AP_SSID" ]; then
     AP_ENABLE=1
     [ ${#AP_SSID} -le 32 ] || die "SSID is longer than 32 characters."
     [ ${#AP_PASSWORD} -ge 8 ] && [ ${#AP_PASSWORD} -le 63 ] || die "Access point needs -p PASSWORD with 8-63 characters."
-    case "$AP_SSID$AP_PASSWORD" in *$'\n'*) die "SSID/password must not contain newlines." ;; esac
-    [[ "$WIFI_COUNTRY" =~ ^[A-Z]{2}$ ]] || die "Invalid country code: $WIFI_COUNTRY"
     # NetworkManager 'shared' mode needs dnsmasq (already in the stock image).
     PACKAGES="$PACKAGES dnsmasq-base"
 fi
@@ -118,8 +169,8 @@ if [ "$USE_CHROOT" -eq 1 ]; then
     fi
 fi
 
-for cmd in curl sha256sum xz sfdisk e2fsck resize2fs debugfs mcopy mtype truncate numfmt; do
-    command -v "$cmd" >/dev/null || die "Missing tool: $cmd (packages: curl xz-utils fdisk e2fsprogs mtools)"
+for cmd in curl sha256sum xz sfdisk e2fsck resize2fs debugfs mcopy mtype truncate numfmt openssl; do
+    command -v "$cmd" >/dev/null || die "Missing tool: $cmd (packages: curl xz-utils fdisk e2fsprogs mtools openssl)"
 done
 
 ROOT_BYTES=$(numfmt --from=iec "$ROOT_SIZE") || die "Invalid root size: $ROOT_SIZE"
@@ -349,17 +400,105 @@ for unit in usb-storage-setup.service usb-share.service; do
     ext_symlink "/etc/systemd/system/multi-user.target.wants/${unit}" "/etc/systemd/system/${unit}"
 done
 
-if [ "$AP_ENABLE" -eq 1 ]; then
-    log "Configuring Wi-Fi access point '${AP_SSID}' (${WIFI_COUNTRY})"
+# YAML double-quoted string.
+yaml_quote() {
+    local v=${1//\\/\\\\}
+    printf '"%s"' "${v//\"/\\\"}"
+}
+
+# NetworkManager keyfile (GKeyFile) string value.
+kf_escape() {
+    local v=${1//\\/\\\\}
+    [ "${v# }" = "$v" ] || v="\\s${v# }"
+    printf '%s' "$v"
+}
+
+# The user is created by cloud-init on first boot (NoCloud seed on the boot
+# partition), the same way Raspberry Pi Imager does it: the Raspberry Pi OS
+# cloud-init distro renames the default user and disables the interactive
+# user dialog. Imager's OS customisation overwrites this file.
+log "Configuring user '${USER_NAME}', hostname '${HOST_NAME}', SSH"
+PASSWORD_HASH=$(printf '%s' "$USER_PASSWORD" | openssl passwd -6 -stdin) || die "openssl passwd failed."
+{
+    cat <<EOF
+#cloud-config
+# Written by rpi-zero-w-usb build-image.sh.
+hostname: ${HOST_NAME}
+manage_etc_hosts: true
+
+users:
+- name: ${USER_NAME}
+  groups: users,adm,dialout,audio,netdev,video,plugdev,cdrom,games,input,gpio,spi,i2c,render,sudo
+  shell: /bin/bash
+  sudo: ALL=(ALL) NOPASSWD:ALL
+  lock_passwd: false
+  passwd: $(yaml_quote "$PASSWORD_HASH")
+EOF
+    if [ -n "$SSH_KEY" ]; then
+        cat <<EOF
+  ssh_authorized_keys:
+  - $(yaml_quote "$SSH_KEY")
+EOF
+    fi
+    cat <<EOF
+
+enable_ssh: true
+ssh_pwauth: true
+EOF
+} > "${TMP}/user-data"
+fat_put "${TMP}/user-data" user-data
+
+if [ -n "$WIFI_SSID$AP_SSID" ]; then
+    log "Setting Wi-Fi country ${WIFI_COUNTRY}"
     # Regulatory domain; without a country the Pi keeps Wi-Fi blocked.
     sed -i -E "s/ ?cfg80211\.ieee80211_regdom=[A-Z]{2}//; 1 s/\$/ cfg80211.ieee80211_regdom=${WIFI_COUNTRY}/" "${TMP}/cmdline.txt"
     echo 0 > "${TMP}/rfkill-0"
     while read -r name; do
         ext_put "${TMP}/rfkill-0" "/var/lib/systemd/rfkill/${name}" 644
     done < <(debugfs -R "ls -p /var/lib/systemd/rfkill" "$EXT" 2>/dev/null | awk -F/ '$6 ~ /wlan$/ { print $6 }')
+    ext_mkdir /etc/NetworkManager/system-connections
+fi
+
+if [ -n "$WIFI_SSID" ]; then
+    log "Configuring Wi-Fi network '${WIFI_SSID}'"
+    {
+        cat <<EOF
+[connection]
+id=usb-storage-wifi
+uuid=$(cat /proc/sys/kernel/random/uuid)
+type=wifi
+interface-name=wlan0
+autoconnect=true
+
+[wifi]
+mode=infrastructure
+ssid=$(kf_escape "$WIFI_SSID")
+EOF
+        if [ -n "$WIFI_PASSWORD" ]; then
+            cat <<EOF
+
+[wifi-security]
+key-mgmt=wpa-psk
+psk=$(kf_escape "$WIFI_PASSWORD")
+EOF
+        fi
+        cat <<EOF
+
+[ipv4]
+method=auto
+
+[ipv6]
+method=auto
+EOF
+    } > "${TMP}/wifi.nmconnection"
+    ext_put "${TMP}/wifi.nmconnection" /etc/NetworkManager/system-connections/usb-storage-wifi.nmconnection 600
+fi
+
+if [ "$AP_ENABLE" -eq 1 ]; then
+    log "Configuring Wi-Fi access point '${AP_SSID}'"
 
     # Created with autoconnect off: first boot may still need the Wi-Fi client
-    # from Imager to install packages, usb-storage-setup switches to the AP
+    # (-W or from Imager) to install packages, usb-storage-setup switches to the AP
     # when it is done.
     cat > "${TMP}/ap.nmconnection" <<EOF
 [connection]
@@ -372,7 +511,7 @@ autoconnect-priority=100
 
 [wifi]
 mode=ap
-ssid=${AP_SSID}
+ssid=$(kf_escape "$AP_SSID")
 band=bg
 channel=6
 
@@ -381,7 +520,7 @@ key-mgmt=wpa-psk
 proto=rsn
 pairwise=ccmp
 group=ccmp
-psk=${AP_PASSWORD}
+psk=$(kf_escape "$AP_PASSWORD")
 
 [ipv4]
 method=shared
@@ -390,7 +529,6 @@ address1=${AP_ADDRESS}
 [ipv6]
 method=disabled
 EOF
-    ext_mkdir /etc/NetworkManager/system-connections
     ext_put "${TMP}/ap.nmconnection" /etc/NetworkManager/system-connections/usb-storage-ap.nmconnection 600
 fi
 
@@ -438,9 +576,9 @@ if [ "$USE_CHROOT" -eq 1 ]; then
     trap - EXIT
 else
     log "Packages will be installed on first boot (network required): ${PACKAGES}"
-    if [ "$AP_ENABLE" -eq 1 ]; then
-        echo "NOTE: configure a Wi-Fi client in Raspberry Pi Imager for the first boot;"
-        echo "      the access point starts after the packages are installed."
+    if [ -z "$WIFI_SSID" ]; then
+        echo "NOTE: no Wi-Fi network given (-W SSID -P PASS): the first boot needs internet,"
+        echo "      set up Wi-Fi in Raspberry Pi Imager or rebuild with -W/-P."
     fi
 fi
 
@@ -455,3 +593,4 @@ rm -f "$IMAGE"
 log "Done: ${OUTPUT} ($(du -h "$OUTPUT" | cut -f1))"
 echo "Flash it with Raspberry Pi Imager -> 'Use custom' (or: xz -dc ... | dd) and boot the Pi."
 echo "On first boot the root grows to ${ROOT_SIZE} and the rest of the card becomes USB storage."
+echo "Login: ssh ${USER_NAME}@${HOST_NAME}.local (password set with -K, default: usbpi)."

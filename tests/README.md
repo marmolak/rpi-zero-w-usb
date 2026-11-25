@@ -31,10 +31,15 @@ First boot, on a fresh card (default 8G):
 - p3 starts right behind p2, ends at the end of the card, type `c`, FAT32
   with label `USBDISK`,
 - `/etc/fstab` mounts p3 at `/mnt/usb_share`, the setup is marked done,
-- the stock Raspberry Pi OS resize did not run.
+- the stock Raspberry Pi OS resize did not run,
+- cloud-init created the user from `build-image.sh` (default `usbpi`, uid
+  1000, sudo, the password hash from the build, home directory), disabled the
+  interactive user dialog, set the hostname and enabled SSH with password
+  login.
 
 Second boot (with `-snapshot`, the card is not changed): p3 is mounted from
-fstab and the setup does not run again.
+fstab, the setup does not run again, the SSH server starts and the login
+prompt shows the hostname.
 
 ### What it does not check
 
@@ -71,5 +76,5 @@ qemu-system-arm -M raspi0 -kernel kernel.img -initrd initramfs \
   -nographic -snapshot
 ```
 
-There is no user on the image (normally Raspberry Pi Imager creates one), so
-log in is not possible; quit QEMU with `Ctrl-a x`.
+Log in on the console as `usbpi` / `usbpi` (the defaults of `build-image.sh`);
+quit QEMU with `Ctrl-a x`.

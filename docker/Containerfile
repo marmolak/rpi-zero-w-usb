@@ -4,6 +4,6 @@
 FROM docker.io/library/alpine:3.24
 
 RUN apk add --no-cache \
-        bash coreutils curl e2fsprogs e2fsprogs-extra mtools sfdisk xz
+        bash coreutils curl e2fsprogs e2fsprogs-extra mtools openssl sfdisk xz
 
 WORKDIR /work

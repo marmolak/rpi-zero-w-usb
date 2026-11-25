@@ -6,6 +6,8 @@
 #   p1 boot unchanged, p2 root grown to ROOT_SIZE, p3 FAT32 'USBDISK' in the
 #   rest of the card, ext4 consistent, fstab entry, setup marked done, and on
 #   a second boot p3 is mounted and the setup does not run again.
+#   Also checks that cloud-init created the user from build-image.sh (default
+#   usbpi/usbpi), set the hostname and enabled SSH with password login.
 #
 # Not covered (QEMU does not emulate it): USB gadget, Wi-Fi/AP, packages
 # (no network), read-only overlay (needs the overlayroot package).
@@ -117,6 +119,13 @@ ROOT_PARTUUID=$(grep -o 'root=PARTUUID=[^ ]*' "${WORK_DIR}/cmdline.txt" | cut -d
 [ -n "$ROOT_PARTUUID" ] || die "No root=PARTUUID in cmdline.txt."
 ROOT_SIZE=$(debugfs -R "cat /etc/usb-storage.conf" "$EXT" 2>/dev/null | sed -n 's/^ROOT_SIZE="\(.*\)"/\1/p')
 [ -n "$ROOT_SIZE" ] || die "No ROOT_SIZE in /etc/usb-storage.conf, not an image from build-image.sh?"
+# User, password hash and hostname from the cloud-init seed of build-image.sh.
+mcopy -n -i "$FAT" ::/user-data "${WORK_DIR}/user-data"
+USER_NAME=$(sed -n 's/^- name: //p' "${WORK_DIR}/user-data" | head -1)
+PASSWORD_HASH=$(sed -n 's/^  passwd: "\(.*\)"$/\1/p' "${WORK_DIR}/user-data" | head -1)
+HOST_NAME=$(sed -n 's/^hostname: //p' "${WORK_DIR}/user-data")
+[ -n "$USER_NAME" ] && [ -n "$PASSWORD_HASH" ] && [ -n "$HOST_NAME" ] \
+    || die "No user/hostname in user-data, not an image from build-image.sh?"
 
 # Test-only changes inside the emulated card:
 #  - no packages (no network in QEMU),
@@ -151,9 +160,10 @@ APPEND="earlycon=pl011,mmio32,0x20201000 console=ttyAMA0,115200 \
 initcall_blacklist=bcm2835_power_driver_init,bcm2835_pm_driver_init \
 root=PARTUUID=${ROOT_PARTUUID} rootfstype=ext4 fsck.repair=yes rootwait"
 
-# boot LOG SUCCESS_REGEX FAILURE_REGEX [extra qemu args]
+# boot LOG SUCCESS_REGEXES FAILURE_REGEX [extra qemu args]
+# SUCCESS_REGEXES: one or more regexes separated by newlines, all must match.
 boot() {
-    local log_file="$1" ok="$2" fail="$3"
+    local log_file="$1" ok="$2" fail="$3" pattern all
     shift 3
     rm -f "$log_file"
     # shellcheck disable=SC2086
@@ -168,7 +178,11 @@ boot() {
         if ! kill -0 "$QEMU_PID" 2>/dev/null; then result="qemu exited"; break; fi
         if [ -f "$log_file" ]; then
             if grep -Eq "$fail" "$log_file"; then result=failure; break; fi
-            if grep -Eq "$ok" "$log_file"; then result=ok; break; fi
+            all=1
+            while IFS= read -r pattern; do
+                grep -aEq "$pattern" "$log_file" || { all=0; break; }
+            done <<< "$ok"
+            if [ "$all" -eq 1 ]; then result=ok; break; fi
         fi
         sleep 5
     done
@@ -182,7 +196,8 @@ boot() {
 }
 
 log "First boot (emulation is slow, this takes several minutes)"
-boot "${WORK_DIR}/boot1.log" 'usb-storage-setup: done' \
+# cloud-init creates the user and enables SSH, wait for its last stage too.
+boot "${WORK_DIR}/boot1.log" $'usb-storage-setup: done\nFinished.*cloud-final\\.service' \
     'Kernel panic|Internal error|Failed to start.*usb-storage-setup|usb-storage-setup\.service: Main process exited' \
     || { grep 'usb-storage-setup' "${WORK_DIR}/boot1.log" | tail -20; die "First boot failed."; }
 grep -a 'usb-storage-setup: ' "${WORK_DIR}/boot1.log" | sed 's/^.*usb-storage-setup: /  setup: /'
@@ -223,13 +238,26 @@ check "fstab mounts p3 at /mnt/usb_share"      sh -c "debugfs -R 'cat /etc/fstab
 check "setup is marked done"                  sh -c "debugfs -R 'stat /var/lib/usb-storage/setup-done' '$EXT' 2>&1 | grep -q '^Inode:'"
 check "stock resize did not run"              sh -c "! grep -Eq 'rpi-resize|growpart' '${WORK_DIR}/boot1.log'"
 
+log "Checking user, hostname and SSH (cloud-init)"
+ext_cat() { debugfs -R "cat $1" "$EXT" 2>/dev/null; }
+ext_link() { debugfs -R "stat $1" "$EXT" 2>/dev/null | sed -n 's/^Fast link dest: "\(.*\)"$/\1/p'; }
+check "user ${USER_NAME} exists (uid 1000)"   sh -c "debugfs -R 'cat /etc/passwd' '$EXT' 2>/dev/null | grep -q '^${USER_NAME}:x:1000:1000:.*:/home/${USER_NAME}:/bin/bash\$'"
+check "user has the password from the build"  eq "$(ext_cat /etc/shadow | awk -F: -v u="$USER_NAME" '$1 == u { print $2 }')" "$PASSWORD_HASH"
+check "user is in the sudo group"             sh -c "debugfs -R 'cat /etc/group' '$EXT' 2>/dev/null | grep -Eq '^sudo:.*[:,]${USER_NAME}(,|\$)'"
+check "home directory exists"                 sh -c "debugfs -R 'stat /home/${USER_NAME}' '$EXT' 2>&1 | grep -q '^Inode:'"
+check "interactive user dialog disabled"      eq "$(ext_link /etc/systemd/system/userconfig.service)" "/dev/null"
+check "hostname is ${HOST_NAME}"              eq "$(ext_cat /etc/hostname)" "$HOST_NAME"
+check "SSH service enabled"                   sh -c "debugfs -R 'stat /etc/systemd/system/multi-user.target.wants/ssh.service' '$EXT' 2>&1 | grep -q '^Inode:'"
+check "SSH password login enabled"            sh -c "debugfs -R 'cat /etc/ssh/sshd_config.d/50-cloud-init.conf' '$EXT' 2>/dev/null | grep -qx 'PasswordAuthentication yes'"
+
 # --- Second boot (snapshot, the card is not changed) --------------------------
 
 log "Second boot (p3 mounted, setup skipped)"
-if boot "${WORK_DIR}/boot2.log" 'login:' 'Kernel panic|Internal error' -snapshot; then
+if boot "${WORK_DIR}/boot2.log" "${HOST_NAME} login:" 'Kernel panic|Internal error' -snapshot; then
     # The console output has colour codes between the words.
     check "p3 is mounted on second boot"      grep -aq 'Mounted.*mnt-usb_share\.mount' "${WORK_DIR}/boot2.log"
     check "setup does not run again"          sh -c "! grep -q 'usb-storage-setup: ' '${WORK_DIR}/boot2.log'"
+    check "SSH server started"                grep -aEq 'Started.*(ssh\.service|OpenBSD Secure Shell)' "${WORK_DIR}/boot2.log"
 else
     echo "  FAIL  second boot"; FAILED=1
 fi

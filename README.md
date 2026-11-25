@@ -19,15 +19,21 @@ happens automatically on the Pi's first boot.
 
 ```sh
 # Debian/Ubuntu: tools needed on the PC (no root needed for the build itself)
-sudo apt install curl xz-utils fdisk e2fsprogs mtools
+sudo apt install curl xz-utils fdisk e2fsprogs mtools openssl
 
 git clone <this repo> && cd rpi-zero-w-usb
-./build-image.sh -a pi-usb -p 'my-wifi-password' -c CZ -O
+./build-image.sh -a pi-usb -p 'my-ap-password' -W 'MyWifi' -P 'my-wifi-password' -c CZ -O
+xz -dc work/*-usb-storage.img.xz | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
 ```
 
 The result is `work/<image>-usb-storage.img.xz` (about 600 MB) with a
-`.sha256` next to it. Flash it with Raspberry Pi Imager
-(see [Flashing and first boot](#flashing-and-first-boot)).
+`.sha256` next to it. The Pi then looks like a USB flash drive with its own
+Wi-Fi access point `pi-usb`: join it and copy files to `smb://192.168.4.1/usb`,
+or log in with `ssh usbpi@192.168.4.1`, password `usbpi`.
+
+`-W`/`-P` is your home Wi-Fi, used on the first boot to install the packages;
+after that the Pi switches to the access point. No Raspberry Pi Imager
+settings are needed (see [Flashing and first boot](#flashing-and-first-boot)).
 
 ### With podman
 
@@ -43,14 +49,16 @@ sudo apt install podman
 brew install podman
 podman machine init && podman machine start   # once
 
-docker/build.sh -a pi-usb -p 'my-wifi-password' -c CZ -O
+docker/build.sh -a pi-usb -p 'my-ap-password' -W 'MyWifi' -P 'my-wifi-password' -c CZ -O
 ```
 
 - The repository is mounted into the container and the result lands in
   `work/` as usual. Paths for `-i`/`-o`/`-w` must be inside the repository,
   relative to its root, e.g. `docker/build.sh -i work/my-image.img.xz`.
 - Packages are always installed on the Pi's first boot (`-n`), the chroot
-  does not work in a container. Set up Wi-Fi in Imager.
+  does not work in a container, so give the Wi-Fi network with `-W`/`-P`.
+- `-k` (SSH key) must point inside the repository too, e.g. copy the key to
+  `work/` first: `cp ~/.ssh/id_ed25519.pub work/ && docker/build.sh -k work/id_ed25519.pub ...`.
 - `CONTAINER_ENGINE=docker docker/build.sh ...` uses Docker instead.
 
 ## Where the images come from
@@ -97,22 +105,33 @@ Downloads are kept in `work/` and reused by later builds.
 | `-i FILE` | use a local image (`.img.xz` or `.img`) | |
 | `-s HASH` | expected sha256 of the image | taken from `URL.sha256` |
 | `-r SIZE` | size of the system (root) partition, the rest of the card becomes the USB drive | `3G` |
+| `-U USER` | user name (with sudo) | `usbpi` |
+| `-K PASS` | password of the user, only its hash is stored in the image | `usbpi` |
+| `-k FILE` | SSH public key for the user, e.g. `~/.ssh/id_ed25519.pub` | |
+| `-H NAME` | hostname, the Pi is reachable as `NAME.local` | `usbpi` |
+| `-W SSID` | Wi-Fi network to connect to | |
+| `-P PASS` | password of that Wi-Fi network (WPA2/WPA3 personal, 8–63 characters; omit for an open network) | |
 | `-a SSID` | run a Wi-Fi access point with this name | off |
 | `-p PASS` | WPA2 password of the access point (8–63 characters) | |
-| `-c CC` | Wi-Fi country code | `CZ` |
+| `-c CC` | Wi-Fi country code (for `-W` and `-a`) | `CZ` |
 | `-O` | read-only system with a RAM overlay, so the Pi can be unplugged at any time | off |
 | `-o FILE` | output file (must end with `.img.xz`) | `work/<image>-usb-storage.img.xz` |
 | `-w DIR` | work/download directory | `work/` |
 | `-n` | never install packages via chroot (see below) | |
 | `-h` | help | |
 
+SSH is always enabled, with password login. The default password `usbpi`
+is the same for every image, change it with `-K` (or `passwd` on the Pi) if
+the Pi is reachable by others, e.g. over the access point.
+
 Examples:
 
 ```sh
-./build-image.sh                                   # USB drive + Samba over your Wi-Fi
-./build-image.sh -a pi-usb -p 'secret123'          # + own access point
-./build-image.sh -a pi-usb -p 'secret123' -O       # + read-only system
-./build-image.sh -r 4G -i ~/Downloads/raspios.img.xz
+./build-image.sh -W 'MyWifi' -P 'wifi-pass'                  # USB drive + Samba over your Wi-Fi
+./build-image.sh -W 'MyWifi' -P 'wifi-pass' -K 'secret' -k ~/.ssh/id_ed25519.pub
+./build-image.sh -W 'MyWifi' -P 'wifi-pass' -a pi-usb -p 'secret123'      # + own access point
+./build-image.sh -W 'MyWifi' -P 'wifi-pass' -a pi-usb -p 'secret123' -O   # + read-only system
+./build-image.sh -r 4G -i ~/Downloads/raspios.img.xz          # Wi-Fi set up in Imager
 ```
 
 ### Packages: on the PC or on the Pi
@@ -121,7 +140,8 @@ The Pi needs a few extra packages (Samba, python3-watchdog, and with `-a`/`-O`
 dnsmasq-base and overlayroot). There are two ways to get them:
 
 - **On the Pi on first boot (default).** Needs internet on the first boot, so
-  set up a Wi-Fi client in Raspberry Pi Imager. Takes a while on a Zero W.
+  give the Wi-Fi network with `-W`/`-P` (or set it up in Raspberry Pi
+  Imager). Takes a while on a Zero W.
 - **In the image on the PC.** Run the script with `sudo` and have qemu
   installed (`sudo apt install qemu-user-static binfmt-support`); the packages
   are then installed in a chroot during the build and the first boot needs
@@ -129,26 +149,32 @@ dnsmasq-base and overlayroot). There are two ways to get them:
 
 ## Flashing and first boot
 
-1. Open Raspberry Pi Imager, choose *Raspberry Pi Zero W*, then
-   *Choose OS → Use custom* and select the `.img.xz`.
-2. In *OS customisation* set user name and password and enable SSH.
-   Set up your Wi-Fi network as well if the packages are installed on the
-   Pi (the default).
-   Without Imager: `xz -dc work/*-usb-storage.img.xz | sudo dd of=/dev/sdX bs=4M status=progress`.
-3. Put the card into the Pi and connect it to the computer with the
+1. Write the image to the SD card, either
+   - with `dd` (replace `/dev/sdX` with the SD card, check with `lsblk`,
+     everything on it is overwritten):
+     `xz -dc work/*-usb-storage.img.xz | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync`,
+   - or with Raspberry Pi Imager: choose *Raspberry Pi Zero W*, then
+     *Choose OS → Use custom* and select the `.img.xz`. *OS customisation*
+     is not needed; if you use it, its user, hostname, SSH and Wi-Fi settings
+     replace those from `build-image.sh` (the Wi-Fi from `-W` stays as well).
+2. Put the card into the Pi and connect it to the computer with the
    **data micro-USB port** (the one marked *USB*, not *PWR*); it is powered
    through it.
-4. Wait. The first boot takes several minutes (longer when packages are
+3. Wait. The first boot takes several minutes (longer when packages are
    installed on the Pi). With `-O` the Pi reboots once at the end.
+4. Log in: `ssh usbpi@usbpi.local` (password `usbpi`, or what you set with
+   `-U`/`-K`/`-H`).
 
-What the first boot does (`usb-storage-setup.service`):
+What the first boot does:
 
-1. grows the root partition to `-r` (default 3G),
-2. installs missing packages,
-3. creates the USB drive partition in the rest of the card (FAT32, label
-   `USBDISK`), mounts it at `/mnt/usb_share` and shares it via Samba,
-4. with `-a`: switches Wi-Fi to the access point,
-5. with `-O`: enables the read-only overlay and reboots.
+- cloud-init creates the user, sets the hostname and enables SSH,
+- `usb-storage-setup.service`:
+  1. grows the root partition to `-r` (default 3G),
+  2. creates the USB drive partition in the rest of the card (FAT32, label
+     `USBDISK`) and mounts it at `/mnt/usb_share`,
+  3. installs missing packages and shares the drive via Samba,
+  4. with `-a`: switches Wi-Fi to the access point,
+  5. with `-O`: enables the read-only overlay and reboots.
 
 ## Using the device
 
@@ -161,7 +187,7 @@ What the first boot does (`usb-storage-setup.service`):
   `192.168.4.1` (SSH and Samba). The Pi has no internet in this mode; for
   updates run `sudo nmcli connection down usb-storage-ap` (from the serial
   console or USB keyboard, the SSH connection over the AP goes down with it);
-  the Pi then joins the Wi-Fi network set up in Imager, and after a reboot it
+  the Pi then joins the Wi-Fi network from `-W` (or Imager), and after a reboot it
   is an access point again.
 - **Read-only system (`-O`):** everything written to the system lives in RAM
   and is gone after a reboot, so unplugging cannot break the system. The USB
@@ -194,6 +220,10 @@ PC it only edits the image file (no mounting, no root):
   root: `resize` in `cmdline.txt`, `rpi-resize.service` (masked) and
   cloud-init `growpart`/`resize_rootfs`,
 - gives the image a new random disk id (PARTUUID),
+- writes the cloud-init `user-data` on the boot partition (user, password
+  hash, SSH key, hostname, SSH on), the same mechanism Raspberry Pi Imager
+  uses,
+- with `-W`: adds a NetworkManager Wi-Fi connection and sets the country code,
 - enables USB device mode (`dtoverlay=dwc2,dr_mode=peripheral`, `dwc2` module),
 - installs the files from `rootfs/` and enables the services,
 - with `-a`: adds a NetworkManager AP connection and sets the country code,
