@@ -133,8 +133,96 @@ while getopts "m:r:o:u:s:i:w:nzU:K:k:H:W:P:Xa:p:c:Oh" opt; do
     esac
 done
 
+# --- Helpers -----------------------------------------------------------------
+
 log() { echo -e "\n==> $*"; }
 die() { echo "ERROR: $*" >&2; exit 1; }
+
+# hex_at FILE OFFSET COUNT: bytes of FILE as one hex string, e.g. "55aa".
+hex_at() { od -An -tx1 -j "$2" -N "$3" "$1" 2>/dev/null | tr -d ' \n'; }
+
+# Field (start, size) of partition N, in sectors, from the partition table of
+# the working image.
+part_field() {
+    sfdisk -d "$IMAGE" | awk -v n="$1" -v key="$2" '
+        $1 ~ n"$" && $2 == ":" {
+            for (i = 3; i <= NF; i++) if ($i ~ "^"key"=") { gsub(/[^0-9]/, "", $(i+1)); print $(i+1) }
+        }'
+}
+
+# Files inside the ext4 root filesystem are written with debugfs. Writing
+# commands are only queued (ext_cmd, ext_mkdir, ext_put, ext_symlink) and run
+# together by ext_flush, which is much faster than one debugfs run per
+# command. Reading (ext_get, debugfs -R) goes to the image directly, so it
+# does NOT see queued changes: read everything needed before changing it, or
+# call ext_flush first.
+ext_cmd() { printf '%s\n' "$*" >> "$DEBUGFS_SCRIPT"; }
+
+ext_flush() {
+    [ -s "$DEBUGFS_SCRIPT" ] || return 0
+    local out
+    out=$(debugfs -w -f "$DEBUGFS_SCRIPT" "$EXT" 2>&1)
+    # 'rm'/'mkdir' of missing/existing entries are expected, anything else is not.
+    if echo "$out" | grep -v -e '^debugfs ' -e '^debugfs: ' -e '^Allocated inode: ' \
+            -e 'File not found by ext2_lookup' -e 'Ext2 directory already exists' \
+            -e 'ext2fs_mkdir: Ext2 directory already exists' | grep -q .; then
+        echo "$out" >&2
+        die "debugfs failed."
+    fi
+    : > "$DEBUGFS_SCRIPT"
+}
+
+ext_get() { debugfs -R "dump -p $1 $2" "$EXT" 2>/dev/null; [ -f "$2" ] || die "Not found in image: $1"; }
+
+ext_exists() { debugfs -R "stat $1" "$EXT" 2>&1 | grep -q '^Inode:'; }
+
+# ext_mkdir /a/b/c  (like mkdir -p, owned by root)
+ext_mkdir() {
+    local path="" part
+    local IFS=/
+    for part in ${1#/}; do
+        path="${path}/${part}"
+        ext_cmd "mkdir ${path}"
+    done
+}
+
+# ext_put LOCAL_FILE IMAGE_PATH MODE  (owned by root)
+ext_put() {
+    ext_cmd "rm $2"
+    # 'write' only takes a name in the current directory.
+    ext_cmd "cd $(dirname "$2")"
+    ext_cmd "write $1 $(basename "$2")"
+    ext_cmd "cd /"
+    ext_cmd "sif $2 mode 0100$3"
+    ext_cmd "sif $2 uid 0"
+    ext_cmd "sif $2 gid 0"
+}
+
+# ext_symlink IMAGE_PATH TARGET
+ext_symlink() {
+    ext_cmd "rm $1"
+    ext_cmd "symlink $1 $2"
+    ext_cmd "sif $1 uid 0"
+    ext_cmd "sif $1 gid 0"
+}
+
+fat_get() { mcopy -n -i "$FAT" "::/$1" "$2"; }
+fat_put() { mcopy -o -i "$FAT" "$1" "::/$2"; }
+
+# YAML double-quoted string.
+yaml_quote() {
+    local v=${1//\\/\\\\}
+    printf '"%s"' "${v//\"/\\\"}"
+}
+
+# NetworkManager keyfile (GKeyFile) string value.
+kf_escape() {
+    local v=${1//\\/\\\\}
+    [ "${v# }" = "$v" ] || v="\\s${v# }"
+    printf '%s' "$v"
+}
+
+# --- Argument checks ---------------------------------------------------------
 
 case "$MODEL" in
     zero|zerow|zero-w)    MODEL=zero;  MODEL_NAME="Raspberry Pi Zero W";   LATEST_URL="$LATEST_URL_ARMHF" ;;
@@ -205,6 +293,8 @@ ROOT_BYTES=$(numfmt --from=iec "$ROOT_SIZE") || die "Invalid root size: $ROOT_SI
 mkdir -p "$WORK_DIR"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
+DEBUGFS_SCRIPT="${TMP}/debugfs.cmds"
+: > "$DEBUGFS_SCRIPT"
 
 # --- 1. Download -------------------------------------------------------------
 
@@ -245,9 +335,9 @@ if [ -n "$SOURCE_SHA256" ]; then
 else
     echo "WARNING: no checksum available, the image is not verified (use -s SHA256)."
 fi
+
 # The format is detected from the content (magic bytes, like file(1)), not
 # from the file name.
-hex_at() { od -An -tx1 -j "$2" -N "$3" "$1" 2>/dev/null | tr -d ' \n'; }
 FORMAT=""
 case "$(hex_at "$SOURCE_IMAGE" 0 6)" in
     fd377a585a00) FORMAT=xz ;;
@@ -288,14 +378,6 @@ esac
 [ "$(hex_at "$IMAGE" 510 2)" = 55aa ] || die "${SOURCE_IMAGE} does not contain a disk image (no partition table)."
 
 # --- 2. Partitions -----------------------------------------------------------
-
-# Start/size (sectors) of partition N, read from the image's partition table.
-part_field() {
-    sfdisk -d "$IMAGE" | awk -v n="$1" -v key="$2" '
-        $1 ~ n"$" && $2 == ":" {
-            for (i = 3; i <= NF; i++) if ($i ~ "^"key"=") { gsub(/[^0-9]/, "", $(i+1)); print $(i+1) }
-        }'
-}
 
 P1_START=$(part_field 1 start)
 P2_START=$(part_field 2 start)
@@ -359,140 +441,84 @@ OLD_DISKID=${OLD_DISKID#0x}
 NEW_DISKID=$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')
 sfdisk --disk-id "$IMAGE" "0x${NEW_DISKID}" >/dev/null
 
-# --- Helpers for editing files inside the image ------------------------------
-
-DEBUGFS_SCRIPT="${TMP}/debugfs.cmds"
-: > "$DEBUGFS_SCRIPT"
-
-# Queue a debugfs command; all queued commands run in one go by ext_flush.
-ext_cmd() { printf '%s\n' "$*" >> "$DEBUGFS_SCRIPT"; }
-
-ext_flush() {
-    [ -s "$DEBUGFS_SCRIPT" ] || return 0
-    local out
-    out=$(debugfs -w -f "$DEBUGFS_SCRIPT" "$EXT" 2>&1)
-    # 'rm'/'mkdir' of missing/existing entries are expected, anything else is not.
-    if echo "$out" | grep -v -e '^debugfs ' -e '^debugfs: ' -e '^Allocated inode: ' \
-            -e 'File not found by ext2_lookup' -e 'Ext2 directory already exists' \
-            -e 'ext2fs_mkdir: Ext2 directory already exists' | grep -q .; then
-        echo "$out" >&2
-        die "debugfs failed."
-    fi
-    : > "$DEBUGFS_SCRIPT"
-}
-
-ext_get() { debugfs -R "dump -p $1 $2" "$EXT" 2>/dev/null; [ -f "$2" ] || die "Not found in image: $1"; }
-
-ext_exists() { debugfs -R "stat $1" "$EXT" 2>&1 | grep -q '^Inode:'; }
-
-# ext_mkdir /a/b/c  (like mkdir -p, owned by root)
-ext_mkdir() {
-    local path="" part
-    local IFS=/
-    for part in ${1#/}; do
-        path="${path}/${part}"
-        ext_cmd "mkdir ${path}"
-    done
-}
-
-# ext_put LOCAL_FILE IMAGE_PATH MODE  (owned by root)
-ext_put() {
-    ext_cmd "rm $2"
-    # 'write' only takes a name in the current directory.
-    ext_cmd "cd $(dirname "$2")"
-    ext_cmd "write $1 $(basename "$2")"
-    ext_cmd "cd /"
-    ext_cmd "sif $2 mode 0100$3"
-    ext_cmd "sif $2 uid 0"
-    ext_cmd "sif $2 gid 0"
-}
-
-# ext_symlink IMAGE_PATH TARGET
-ext_symlink() {
-    ext_cmd "rm $1"
-    ext_cmd "symlink $1 $2"
-    ext_cmd "sif $1 uid 0"
-    ext_cmd "sif $1 gid 0"
-}
-
-fat_get() { mcopy -n -i "$FAT" "::/$1" "$2"; }
-fat_put() { mcopy -o -i "$FAT" "$1" "::/$2"; }
-
 # --- 3. System configuration -------------------------------------------------
 
-fat_get cmdline.txt "${TMP}/cmdline.txt"
-fat_get config.txt "${TMP}/config.txt"
-ext_get /etc/fstab "${TMP}/fstab"
+# Each step edits the copies of cmdline.txt/config.txt in TMP (written back
+# at the end) or queues changes of the root filesystem (see ext_cmd).
 
-log "Disabling first-boot auto-resize"
-# Trixie triggers the resize with a 'resize' token on the kernel command line
-# (handled by rpi-resize.service); cloud-init has its own growpart/resizefs.
-sed -i -E 's/(^| )resize( |$)/\1/; s/ +$//' "${TMP}/cmdline.txt"
-ext_symlink /etc/systemd/system/rpi-resize.service /dev/null
-cat > "${TMP}/99-usb-storage.cfg" <<'EOF'
+disable_auto_resize() {
+    log "Disabling first-boot auto-resize"
+    # Trixie triggers the resize with a 'resize' token on the kernel command
+    # line (handled by rpi-resize.service); cloud-init has its own
+    # growpart/resizefs.
+    sed -i -E 's/(^| )resize( |$)/\1/; s/ +$//' "${TMP}/cmdline.txt"
+    ext_symlink /etc/systemd/system/rpi-resize.service /dev/null
+    cat > "${TMP}/99-usb-storage.cfg" <<'EOF'
 # Keep the root partition at its fixed size, the rest of the card is USB storage.
 growpart:
   mode: "off"
 resize_rootfs: false
 EOF
-ext_mkdir /etc/cloud/cloud.cfg.d
-ext_put "${TMP}/99-usb-storage.cfg" /etc/cloud/cloud.cfg.d/99-usb-storage.cfg 644
-
-log "Updating disk id ${OLD_DISKID} -> ${NEW_DISKID}"
-sed -i "s/${OLD_DISKID}/${NEW_DISKID}/g" "${TMP}/cmdline.txt" "${TMP}/fstab"
-grep -q "PARTUUID=${NEW_DISKID}-02" "${TMP}/cmdline.txt" || die "cmdline.txt does not use the expected PARTUUID."
-ext_put "${TMP}/fstab" /etc/fstab 644
-
-log "Enabling USB gadget mode (dwc2)"
-printf '\n[all]\ndtoverlay=dwc2,dr_mode=peripheral\n' >> "${TMP}/config.txt"
-echo "dwc2" > "${TMP}/modules-usb-storage.conf"
-ext_put "${TMP}/modules-usb-storage.conf" /etc/modules-load.d/usb-storage.conf 644
-
-log "Installing USB storage files"
-while IFS= read -r -d '' dir; do
-    ext_mkdir "/${dir#./}"
-done < <(cd "${SCRIPT_DIR}/rootfs" && find . -mindepth 1 -type d -print0)
-while IFS= read -r -d '' file; do
-    src="${SCRIPT_DIR}/rootfs/${file#./}"
-    if [ "$file" = ./etc/usb-storage.conf ]; then
-        sed -e "s/^PACKAGES=.*/PACKAGES=\"${PACKAGES}\"/" \
-            -e "s/^ROOT_SIZE=.*/ROOT_SIZE=\"${ROOT_SIZE}\"/" \
-            -e "s/^AP_ENABLE=.*/AP_ENABLE=${AP_ENABLE}/" \
-            -e "s/^OVERLAY_ENABLE=.*/OVERLAY_ENABLE=${OVERLAY}/" \
-            "$src" > "${TMP}/usb-storage.conf"
-        src="${TMP}/usb-storage.conf"
-    fi
-    case "$file" in
-        ./usr/local/sbin/*) mode=755 ;;
-        *)                  mode=644 ;;
-    esac
-    ext_put "$src" "/${file#./}" "$mode"
-done < <(cd "${SCRIPT_DIR}/rootfs" && find . -type f -print0)
-for unit in usb-storage-setup.service usb-share.service; do
-    ext_symlink "/etc/systemd/system/multi-user.target.wants/${unit}" "/etc/systemd/system/${unit}"
-done
-
-# YAML double-quoted string.
-yaml_quote() {
-    local v=${1//\\/\\\\}
-    printf '"%s"' "${v//\"/\\\"}"
+    ext_mkdir /etc/cloud/cloud.cfg.d
+    ext_put "${TMP}/99-usb-storage.cfg" /etc/cloud/cloud.cfg.d/99-usb-storage.cfg 644
 }
 
-# NetworkManager keyfile (GKeyFile) string value.
-kf_escape() {
-    local v=${1//\\/\\\\}
-    [ "${v# }" = "$v" ] || v="\\s${v# }"
-    printf '%s' "$v"
+# Point cmdline.txt and fstab to the new disk id (set in section 2).
+update_disk_id() {
+    log "Updating disk id ${OLD_DISKID} -> ${NEW_DISKID}"
+    ext_get /etc/fstab "${TMP}/fstab"
+    sed -i "s/${OLD_DISKID}/${NEW_DISKID}/g" "${TMP}/cmdline.txt" "${TMP}/fstab"
+    grep -q "PARTUUID=${NEW_DISKID}-02" "${TMP}/cmdline.txt" || die "cmdline.txt does not use the expected PARTUUID."
+    ext_put "${TMP}/fstab" /etc/fstab 644
+}
+
+enable_usb_gadget() {
+    log "Enabling USB gadget mode (dwc2)"
+    printf '\n[all]\ndtoverlay=dwc2,dr_mode=peripheral\n' >> "${TMP}/config.txt"
+    echo "dwc2" > "${TMP}/modules-usb-storage.conf"
+    ext_put "${TMP}/modules-usb-storage.conf" /etc/modules-load.d/usb-storage.conf 644
+}
+
+# Copy the rootfs/ tree (scripts, services, settings) into the image and
+# enable the services. /etc/usb-storage.conf gets the build options.
+install_rootfs_files() {
+    local dir file src mode unit
+    log "Installing USB storage files"
+    while IFS= read -r -d '' dir; do
+        ext_mkdir "/${dir#./}"
+    done < <(cd "${SCRIPT_DIR}/rootfs" && find . -mindepth 1 -type d -print0)
+    while IFS= read -r -d '' file; do
+        src="${SCRIPT_DIR}/rootfs/${file#./}"
+        if [ "$file" = ./etc/usb-storage.conf ]; then
+            # The values contain no '/', '&' or '"' (checked or fixed above).
+            sed -e "s/^PACKAGES=.*/PACKAGES=\"${PACKAGES}\"/" \
+                -e "s/^ROOT_SIZE=.*/ROOT_SIZE=\"${ROOT_SIZE}\"/" \
+                -e "s/^AP_ENABLE=.*/AP_ENABLE=${AP_ENABLE}/" \
+                -e "s/^OVERLAY_ENABLE=.*/OVERLAY_ENABLE=${OVERLAY}/" \
+                "$src" > "${TMP}/usb-storage.conf"
+            src="${TMP}/usb-storage.conf"
+        fi
+        case "$file" in
+            ./usr/local/sbin/*) mode=755 ;;
+            *)                  mode=644 ;;
+        esac
+        ext_put "$src" "/${file#./}" "$mode"
+    done < <(cd "${SCRIPT_DIR}/rootfs" && find . -type f -print0)
+    for unit in usb-storage-setup.service usb-share.service; do
+        ext_symlink "/etc/systemd/system/multi-user.target.wants/${unit}" "/etc/systemd/system/${unit}"
+    done
 }
 
 # The user is created by cloud-init on first boot (NoCloud seed on the boot
 # partition), the same way Raspberry Pi Imager does it: the Raspberry Pi OS
 # cloud-init distro renames the default user and disables the interactive
 # user dialog. Imager's OS customisation overwrites this file.
-log "Configuring user '${USER_NAME}', hostname '${HOST_NAME}', SSH"
-PASSWORD_HASH=$(printf '%s' "$USER_PASSWORD" | openssl passwd -6 -stdin) || die "openssl passwd failed."
-{
-    cat <<EOF
+configure_user() {
+    local password_hash
+    log "Configuring user '${USER_NAME}', hostname '${HOST_NAME}', SSH"
+    password_hash=$(printf '%s' "$USER_PASSWORD" | openssl passwd -6 -stdin) || die "openssl passwd failed."
+    {
+        cat <<EOF
 #cloud-config
 # Written by rpi-zero-w-usb build-image.sh.
 hostname: ${HOST_NAME}
@@ -504,23 +530,26 @@ users:
   shell: /bin/bash
   sudo: ALL=(ALL) NOPASSWD:ALL
   lock_passwd: false
-  passwd: $(yaml_quote "$PASSWORD_HASH")
+  passwd: $(yaml_quote "$password_hash")
 EOF
-    if [ -n "$SSH_KEY" ]; then
-        cat <<EOF
+        if [ -n "$SSH_KEY" ]; then
+            cat <<EOF
   ssh_authorized_keys:
   - $(yaml_quote "$SSH_KEY")
 EOF
-    fi
-    cat <<EOF
+        fi
+        cat <<EOF
 
 enable_ssh: true
 ssh_pwauth: true
 EOF
-} > "${TMP}/user-data"
-fat_put "${TMP}/user-data" user-data
+    } > "${TMP}/user-data"
+    fat_put "${TMP}/user-data" user-data
+}
 
-if [ -n "$WIFI_SSID$AP_SSID" ]; then
+# Needed for both the Wi-Fi client and the access point.
+configure_wifi_country() {
+    local name
     log "Setting Wi-Fi country ${WIFI_COUNTRY}"
     # Regulatory domain; without a country the Pi keeps Wi-Fi blocked.
     sed -i -E "s/ ?cfg80211\.ieee80211_regdom=[A-Z]{2}//; 1 s/\$/ cfg80211.ieee80211_regdom=${WIFI_COUNTRY}/" "${TMP}/cmdline.txt"
@@ -529,9 +558,10 @@ if [ -n "$WIFI_SSID$AP_SSID" ]; then
         ext_put "${TMP}/rfkill-0" "/var/lib/systemd/rfkill/${name}" 644
     done < <(debugfs -R "ls -p /var/lib/systemd/rfkill" "$EXT" 2>/dev/null | awk -F/ '$6 ~ /wlan$/ { print $6 }')
     ext_mkdir /etc/NetworkManager/system-connections
-fi
+}
 
-if [ -n "$WIFI_SSID" ]; then
+# NetworkManager connection to the -W network.
+configure_wifi_client() {
     log "Configuring Wi-Fi network '${WIFI_SSID}'"
     {
         cat <<EOF
@@ -567,14 +597,14 @@ method=auto
 EOF
     } > "${TMP}/wifi.nmconnection"
     ext_put "${TMP}/wifi.nmconnection" /etc/NetworkManager/system-connections/usb-storage-wifi.nmconnection 600
-fi
+}
 
-if [ "$AP_ENABLE" -eq 1 ]; then
+# NetworkManager access point (-a). Created with autoconnect off: the first
+# boot may still need the Wi-Fi client (-W or from Imager) to install
+# packages, usb-storage-setup switches to the AP when it is done. After that
+# its higher priority wins over the client on every boot.
+configure_access_point() {
     log "Configuring Wi-Fi access point '${AP_SSID}'"
-
-    # Created with autoconnect off: first boot may still need the Wi-Fi client
-    # (-W or from Imager) to install packages, usb-storage-setup switches to the AP
-    # when it is done.
     cat > "${TMP}/ap.nmconnection" <<EOF
 [connection]
 id=usb-storage-ap
@@ -605,7 +635,19 @@ address1=${AP_ADDRESS}
 method=disabled
 EOF
     ext_put "${TMP}/ap.nmconnection" /etc/NetworkManager/system-connections/usb-storage-ap.nmconnection 600
-fi
+}
+
+fat_get cmdline.txt "${TMP}/cmdline.txt"
+fat_get config.txt "${TMP}/config.txt"
+
+disable_auto_resize
+update_disk_id
+enable_usb_gadget
+install_rootfs_files
+configure_user
+[ -z "$WIFI_SSID$AP_SSID" ] || configure_wifi_country
+[ -z "$WIFI_SSID" ]         || configure_wifi_client
+[ "$AP_ENABLE" -eq 0 ]      || configure_access_point
 
 fat_put "${TMP}/cmdline.txt" cmdline.txt
 fat_put "${TMP}/config.txt" config.txt
