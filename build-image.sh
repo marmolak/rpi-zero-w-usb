@@ -50,6 +50,7 @@ AP_PASSWORD=""
 AP_ADDRESS="192.168.4.1/24"
 WIFI_SSID=""
 WIFI_PASSWORD=""
+WIFI_PASSWORD_SET=0
 WIFI_HIDDEN=0
 USER_NAME="usbpi"
 USER_PASSWORD="usbpi"
@@ -90,7 +91,7 @@ Usage: $0 [options]
   -W SSID   connect to this Wi-Fi network (needed on first boot to install
             the packages, unless they were installed via chroot)
   -P PASS   password of the Wi-Fi network (8-63 characters, WPA2/WPA3
-            personal); omit for an open network
+            personal), required with -W; -P '' for an open network
   -X        the Wi-Fi network from -W is hidden (does not broadcast its name)
 
   -a SSID   run a Wi-Fi access point with this SSID (enabled after first-boot
@@ -121,7 +122,7 @@ while getopts "m:r:o:u:s:i:w:nzU:K:k:H:W:P:Xa:p:c:Oh" opt; do
         k) SSH_KEY_FILE="$OPTARG" ;;
         H) HOST_NAME="$OPTARG" ;;
         W) WIFI_SSID="$OPTARG" ;;
-        P) WIFI_PASSWORD="$OPTARG" ;;
+        P) WIFI_PASSWORD="$OPTARG"; WIFI_PASSWORD_SET=1 ;;
         X) WIFI_HIDDEN=1 ;;
         a) AP_SSID="$OPTARG" ;;
         p) AP_PASSWORD="$OPTARG" ;;
@@ -164,7 +165,11 @@ esac
 if [ -n "$WIFI_SSID$AP_SSID" ]; then
     [[ "$WIFI_COUNTRY" =~ ^[A-Z]{2}$ ]] || die "Invalid country code: $WIFI_COUNTRY"
 fi
-[ -n "$WIFI_SSID" ] || [ -z "$WIFI_PASSWORD" ] || die "-P needs -W SSID."
+[ -n "$WIFI_SSID" ] || [ "$WIFI_PASSWORD_SET" -eq 0 ] || die "-P needs -W SSID."
+# Without a password the network would silently be treated as open, so an
+# open network has to be asked for explicitly.
+[ -z "$WIFI_SSID" ] || [ "$WIFI_PASSWORD_SET" -eq 1 ] \
+    || die "Wi-Fi network needs a password (-P), use -P '' for an open network."
 [ -n "$WIFI_SSID" ] || [ "$WIFI_HIDDEN" -eq 0 ] || die "-X needs -W SSID."
 if [ -n "$WIFI_SSID" ]; then
     [ ${#WIFI_SSID} -le 32 ] || die "Wi-Fi SSID is longer than 32 characters."
