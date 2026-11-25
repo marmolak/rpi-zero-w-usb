@@ -217,6 +217,7 @@ Repository layout:
 | `rootfs/usr/local/sbin/usb-share-watch` | exports the drive via USB, re-attaches after changes |
 | `rootfs/usr/local/sbin/usb-storage-overlay` | turns the read-only overlay on/off |
 | `rootfs/etc/usb-storage.conf` | settings on the Pi |
+| `tests/qemu-layout-test.sh` | boots the image in QEMU and checks the SD card layout, see [tests/README.md](tests/README.md) |
 | `rpi-usb.sh` | the original script (legacy, see below) |
 
 ## Troubleshooting

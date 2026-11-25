@@ -1,0 +1,75 @@
+# Tests
+
+## qemu-layout-test.sh: SD card layout in an emulated Pi Zero
+
+Builds an image with `build-image.sh`, boots it in QEMU (machine `raspi0`,
+Raspberry Pi Zero) and checks what the first-boot setup did to the card.
+Runs as a normal user, no root needed.
+
+```sh
+# Debian/Ubuntu
+sudo apt install qemu-system-arm fdisk e2fsprogs mtools xz-utils curl
+
+tests/qemu-layout-test.sh                     # build from the latest Lite image
+tests/qemu-layout-test.sh -i raspios.img.xz   # build from a local stock image
+tests/qemu-layout-test.sh -b work/x-usb-storage.img.xz   # test a built image
+tests/qemu-layout-test.sh -c 16G              # emulated card size (power of 2)
+```
+
+Takes about 10–15 minutes (the emulated ARMv6 is slow). The output ends with
+`RESULT: PASS` (exit code 0) or `RESULT: FAIL` (exit code 1); exit code 2 is
+an error before the checks. Files and serial console logs
+(`boot1.log`, `boot2.log`) are kept in `tests/work/`.
+
+### What it checks
+
+First boot, on a fresh card (default 8G):
+
+- p1 (boot) is unchanged,
+- p2 (root) is grown to `ROOT_SIZE` (from `/etc/usb-storage.conf`, `-r` of
+  `build-image.sh`) and the ext4 fills it and is consistent,
+- p3 starts right behind p2, ends at the end of the card, type `c`, FAT32
+  with label `USBDISK`,
+- `/etc/fstab` mounts p3 at `/mnt/usb_share`, the setup is marked done,
+- the stock Raspberry Pi OS resize did not run.
+
+Second boot (with `-snapshot`, the card is not changed): p3 is mounted from
+fstab and the setup does not run again.
+
+### What it does not check
+
+QEMU does not emulate these, test them on a real Pi Zero W:
+
+- USB gadget mode (`g_mass_storage`, the PC seeing the drive),
+- Wi-Fi and the access point,
+- package installation (no network in the emulation),
+- the read-only overlay (needs the `overlayroot` package).
+
+### Test-only changes
+
+To boot in QEMU at all, the test changes a few things that are **not** part of
+the real image:
+
+| Change | Why |
+|--------|-----|
+| `PACKAGES=""` in `/etc/usb-storage.conf` | no network, the setup would retry apt for minutes |
+| drop-in for `usb-storage-setup.service`: output to the console, `sync` at the end | the test follows the setup on the serial console |
+| `bcm2708-rpi-zero.dtb` instead of `bcm2708-rpi-zero-w.dtb` | on the Zero W the PL011 UART is used by Bluetooth, the console would stay silent |
+| `initcall_blacklist=bcm2835_power_driver_init,...` | QEMU does not emulate the power domain block, the driver crashes the kernel |
+| kernel, initramfs and device tree passed to QEMU directly | QEMU does not run the Raspberry Pi firmware, `config.txt`/`cmdline.txt` are not used |
+| card truncated to a power of two | QEMU requires it for SD cards |
+
+### Manual run
+
+To look around in the emulated Pi yourself, after a test run:
+
+```sh
+cd tests/work
+qemu-system-arm -M raspi0 -kernel kernel.img -initrd initramfs \
+  -dtb bcm2708-rpi-zero.dtb -drive file=sd.img,if=sd,format=raw \
+  -append "console=ttyAMA0,115200 initcall_blacklist=bcm2835_power_driver_init,bcm2835_pm_driver_init root=/dev/mmcblk0p2 rootwait" \
+  -nographic -snapshot
+```
+
+There is no user on the image (normally Raspberry Pi Imager creates one), so
+log in is not possible; quit QEMU with `Ctrl-a x`.
