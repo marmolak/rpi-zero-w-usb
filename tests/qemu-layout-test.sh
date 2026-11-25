@@ -227,11 +227,24 @@ grep -a 'usb-storage-setup: ' "${WORK_DIR}/boot1.log" | sed 's/^.*usb-storage-se
 
 log "Checking card layout"
 FAILED=0
+# check DESCRIPTION COMMAND...: PASS when COMMAND succeeds.
 check() {
     local desc="$1"; shift
     if "$@" >/dev/null 2>&1; then echo "  PASS  $desc"; else echo "  FAIL  $desc"; FAILED=1; fi
 }
-eq() { [ "$1" = "$2" ]; }
+
+# Conditions for check. Regular expressions are extended (grep -E) and
+# match per line.
+eq()         { [ "$1" = "$2" ]; }                       # eq A B
+has()        { grep -Eq -- "$1" <<< "$2"; }             # has REGEX TEXT
+in_log()     { grep -aEq -- "$1" "$2"; }                # in_log REGEX FILE
+not_in_log() { ! grep -aEq -- "$1" "$2"; }              # not_in_log REGEX FILE
+
+# Files in the root filesystem of the emulated card.
+ext_cat()    { debugfs -R "cat $1" "$EXT" 2>/dev/null; }
+ext_exists() { debugfs -R "stat $1" "$EXT" 2>&1 | grep -q '^Inode:'; }
+ext_link()   { debugfs -R "stat $1" "$EXT" 2>/dev/null | sed -n 's/^Fast link dest: "\(.*\)"$/\1/p'; }
+ext_has()    { has "$2" "$(ext_cat "$1")"; }            # ext_has FILE REGEX
 
 sfdisk -l "$SD" | grep -E "^${SD}[0-9]" | sed "s|${SD}|  sd.img|"
 
@@ -252,33 +265,31 @@ EXT_BLOCKS=$(debugfs -R stats "$EXT" 2>/dev/null | awk -F: '/^Block count/ { gsu
 check "root ext4 fills its partition"         eq "$((EXT_BLOCKS * 8))" "$P2_SIZE"
 if [ -n "$P3_START" ]; then
     P3_FAT="${SD}@@$((P3_START * 512))"
-    check "p3 is FAT32"                       sh -c "minfo -i '$P3_FAT' :: | grep -q 'disk type=\"FAT32'"
-    check "p3 label is USBDISK"               sh -c "mlabel -s -i '$P3_FAT' :: | grep -q USBDISK"
+    check "p3 is FAT32"                       has 'disk type="FAT32' "$(minfo -i "$P3_FAT" ::)"
+    check "p3 label is USBDISK"               has 'USBDISK' "$(mlabel -s -i "$P3_FAT" ::)"
 fi
-check "fstab mounts p3 at /mnt/usb_share"      sh -c "debugfs -R 'cat /etc/fstab' '$EXT' 2>/dev/null | grep -q 'PARTUUID=.*-03 /mnt/usb_share vfat'"
-check "setup is marked done"                  sh -c "debugfs -R 'stat /var/lib/usb-storage/setup-done' '$EXT' 2>&1 | grep -q '^Inode:'"
-check "stock resize did not run"              sh -c "! grep -Eq 'rpi-resize|growpart' '${WORK_DIR}/boot1.log'"
+check "fstab mounts p3 at /mnt/usb_share"      ext_has /etc/fstab 'PARTUUID=.*-03 /mnt/usb_share vfat'
+check "setup is marked done"                  ext_exists /var/lib/usb-storage/setup-done
+check "stock resize did not run"              not_in_log 'rpi-resize|growpart' "${WORK_DIR}/boot1.log"
 
 log "Checking user, hostname and SSH (cloud-init)"
-ext_cat() { debugfs -R "cat $1" "$EXT" 2>/dev/null; }
-ext_link() { debugfs -R "stat $1" "$EXT" 2>/dev/null | sed -n 's/^Fast link dest: "\(.*\)"$/\1/p'; }
-check "user ${USER_NAME} exists (uid 1000)"   sh -c "debugfs -R 'cat /etc/passwd' '$EXT' 2>/dev/null | grep -q '^${USER_NAME}:x:1000:1000:.*:/home/${USER_NAME}:/bin/bash\$'"
+check "user ${USER_NAME} exists (uid 1000)"   ext_has /etc/passwd "^${USER_NAME}:x:1000:1000:.*:/home/${USER_NAME}:/bin/bash\$"
 check "user has the password from the build"  eq "$(ext_cat /etc/shadow | awk -F: -v u="$USER_NAME" '$1 == u { print $2 }')" "$PASSWORD_HASH"
-check "user is in the sudo group"             sh -c "debugfs -R 'cat /etc/group' '$EXT' 2>/dev/null | grep -Eq '^sudo:.*[:,]${USER_NAME}(,|\$)'"
-check "home directory exists"                 sh -c "debugfs -R 'stat /home/${USER_NAME}' '$EXT' 2>&1 | grep -q '^Inode:'"
+check "user is in the sudo group"             ext_has /etc/group "^sudo:.*[:,]${USER_NAME}(,|\$)"
+check "home directory exists"                 ext_exists "/home/${USER_NAME}"
 check "interactive user dialog disabled"      eq "$(ext_link /etc/systemd/system/userconfig.service)" "/dev/null"
 check "hostname is ${HOST_NAME}"              eq "$(ext_cat /etc/hostname)" "$HOST_NAME"
-check "SSH service enabled"                   sh -c "debugfs -R 'stat /etc/systemd/system/multi-user.target.wants/ssh.service' '$EXT' 2>&1 | grep -q '^Inode:'"
-check "SSH password login enabled"            sh -c "debugfs -R 'cat /etc/ssh/sshd_config.d/50-cloud-init.conf' '$EXT' 2>/dev/null | grep -qx 'PasswordAuthentication yes'"
+check "SSH service enabled"                   ext_exists /etc/systemd/system/multi-user.target.wants/ssh.service
+check "SSH password login enabled"            ext_has /etc/ssh/sshd_config.d/50-cloud-init.conf '^PasswordAuthentication yes$'
 
 # --- Second boot (snapshot, the card is not changed) --------------------------
 
 log "Second boot (p3 mounted, setup skipped)"
 if boot "${WORK_DIR}/boot2.log" "${HOST_NAME} login:" 'Kernel panic|Internal error' -snapshot; then
     # The console output has colour codes between the words.
-    check "p3 is mounted on second boot"      grep -aq 'Mounted.*mnt-usb_share\.mount' "${WORK_DIR}/boot2.log"
-    check "setup does not run again"          sh -c "! grep -q 'usb-storage-setup: ' '${WORK_DIR}/boot2.log'"
-    check "SSH server started"                grep -aEq 'Started.*(ssh\.service|OpenBSD Secure Shell)' "${WORK_DIR}/boot2.log"
+    check "p3 is mounted on second boot"      in_log 'Mounted.*mnt-usb_share\.mount' "${WORK_DIR}/boot2.log"
+    check "setup does not run again"          not_in_log 'usb-storage-setup: ' "${WORK_DIR}/boot2.log"
+    check "SSH server started"                in_log 'Started.*(ssh\.service|OpenBSD Secure Shell)' "${WORK_DIR}/boot2.log"
 else
     echo "  FAIL  second boot"; FAILED=1
 fi
