@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+#
+# Toggle the read-only root filesystem with a RAM overlay (overlayroot).
+#
+# With the overlay on, every change to / lives in RAM only and is gone after
+# a reboot, so pulling the power cannot damage the system. The USB storage
+# partition is not part of the overlay (recurse=0) and stays writable.
+#
+#   usb-storage-overlay status
+#   usb-storage-overlay on      # reboots
+#   usb-storage-overlay off     # reboots; make your changes, then 'on' again
+
+set -euo pipefail
+
+CMDLINE=/boot/firmware/cmdline.txt
+OPTION="overlayroot=tmpfs:recurse=0"
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+active() { grep -qw 'overlayroot=tmpfs[^ ]*' /proc/cmdline && findmnt -no FSTYPE / | grep -qx overlay; }
+
+boot_rw() {
+    if findmnt -no OPTIONS /boot/firmware | grep -qw ro; then
+        mount -o remount,rw /boot/firmware
+    fi
+}
+
+case "${1:-status}" in
+    status)
+        if active; then echo "overlay: active"; else echo "overlay: inactive"; fi
+        if grep -qw "$OPTION" "$CMDLINE"; then echo "next boot: on"; else echo "next boot: off"; fi
+        ;;
+    on)
+        [ "$(id -u)" -eq 0 ] || die "Run as root."
+        dpkg-query -W -f='${Status}' overlayroot 2>/dev/null | grep -q "ok installed" \
+            || die "overlayroot is not installed: apt install overlayroot"
+        boot_rw
+        # apt only rebuilds the initramfs of the newest kernel, the Pi Zero
+        # boots the ARMv6 one; make sure the running kernel's has the hook
+        # (update-initramfs also copies it to /boot/firmware).
+        INITRD="/boot/initrd.img-$(uname -r)"
+        if ! lsinitramfs "$INITRD" 2>/dev/null | grep -q overlayroot; then
+            echo "Rebuilding initramfs for $(uname -r) (takes a few minutes on a Pi Zero)."
+            update-initramfs -u -k "$(uname -r)"
+            lsinitramfs "$INITRD" | grep -q overlayroot || die "initramfs ${INITRD} does not contain overlayroot."
+        fi
+        sed -i -E "s/ ?overlayroot=[^ ]*//; 1 s/\$/ ${OPTION}/" "$CMDLINE"
+        sync
+        echo "Overlay enabled, rebooting."
+        systemctl reboot
+        ;;
+    off)
+        [ "$(id -u)" -eq 0 ] || die "Run as root."
+        boot_rw
+        sed -i -E "s/ ?overlayroot=[^ ]*//" "$CMDLINE"
+        sync
+        echo "Overlay disabled, rebooting."
+        systemctl reboot
+        ;;
+    *)
+        echo "Usage: $0 status|on|off" >&2
+        exit 1
+        ;;
+esac

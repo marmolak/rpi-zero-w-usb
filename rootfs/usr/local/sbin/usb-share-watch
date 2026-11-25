@@ -1,0 +1,85 @@
+#!/usr/bin/python3
+"""Export the USB storage partition via g_mass_storage and re-export it after
+files change, so the USB host sees what was written via Samba."""
+
+import shlex
+import subprocess
+import time
+
+from watchdog.events import FileSystemEventHandler
+from watchdog.observers import Observer
+
+CONF_FILE = "/etc/usb-storage.conf"
+DEVICE_FILE = "/var/lib/usb-storage/device"
+ACT_EVENTS = {"created", "deleted", "modified", "moved", "closed"}
+
+
+def read_conf(path):
+    conf = {}
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.split("=", 1)
+                conf[key.strip()] = " ".join(shlex.split(value))
+    return conf
+
+
+CONF = read_conf(CONF_FILE)
+WATCH_PATH = CONF.get("MOUNTPOINT", "/mnt/usb_share")
+REFRESH_DELAY = int(CONF.get("REFRESH_DELAY", "30"))
+READONLY = CONF.get("USB_READONLY", "1")
+
+with open(DEVICE_FILE) as f:
+    DEVICE = f.read().strip()
+
+CMD_MOUNT = [
+    "modprobe", "g_mass_storage",
+    f"file={DEVICE}", "stall=0", f"ro={READONLY}", "removable=1",
+    "idVendor=0x0781", "idProduct=0x5572", "bcdDevice=0x011a",
+    "iManufacturer=SanDisk", "iProduct=Cruzer Switch", "iSerialNumber=1234567890",
+]
+CMD_UNMOUNT = ["modprobe", "-r", "g_mass_storage"]
+
+
+class DirtyHandler(FileSystemEventHandler):
+    def __init__(self):
+        self.reset()
+
+    def on_any_event(self, event):
+        if event.event_type in ACT_EVENTS:
+            self.dirty = True
+            self.dirty_time = time.time()
+
+    def reset(self):
+        self.dirty = False
+        self.dirty_time = 0
+
+
+def main():
+    subprocess.run(CMD_MOUNT, check=False)
+
+    handler = DirtyHandler()
+    observer = Observer()
+    observer.schedule(handler, path=WATCH_PATH, recursive=True)
+    observer.start()
+
+    try:
+        while True:
+            if handler.dirty and time.time() - handler.dirty_time >= REFRESH_DELAY:
+                handler.reset()
+                subprocess.run(CMD_UNMOUNT, check=False)
+                time.sleep(1)
+                subprocess.run(["sync"], check=False)
+                time.sleep(1)
+                subprocess.run(CMD_MOUNT, check=False)
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        observer.stop()
+        observer.join()
+
+
+if __name__ == "__main__":
+    main()

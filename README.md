@@ -1,5 +1,249 @@
 # rpi-zero-w-usb
-A script that helps turn Raspberry Pi Zero W into a USB mass storage device.
+
+Turns a Raspberry Pi Zero W into a USB flash drive that you can also fill
+over Wi-Fi (Samba).
+
+`build-image.sh` takes an official Raspberry Pi OS Lite image, prepares it on
+your Linux PC and produces a ready-to-flash `.img.xz`. The rest of the setup
+happens automatically on the Pi's first boot.
+
+- [Quick start](#quick-start)
+- [Where the images come from](#where-the-images-come-from)
+- [Options](#options)
+- [Flashing and first boot](#flashing-and-first-boot)
+- [Using the device](#using-the-device)
+- [How it works](#how-it-works)
+- [Troubleshooting](#troubleshooting)
+
+## Quick start
+
+```sh
+# Debian/Ubuntu: tools needed on the PC (no root needed for the build itself)
+sudo apt install curl xz-utils fdisk e2fsprogs mtools
+
+git clone <this repo> && cd rpi-zero-w-usb
+./build-image.sh -a pi-usb -p 'my-wifi-password' -c CZ -O
+```
+
+The result is `work/<image>-usb-storage.img.xz` (about 600 MB) with a
+`.sha256` next to it. Flash it with Raspberry Pi Imager
+(see [Flashing and first boot](#flashing-and-first-boot)).
+
+### With podman
+
+Instead of installing the tools on the PC, you can run the script in a small
+Alpine container (~20 MB) with [podman](https://podman.io/). This works the
+same on Linux and macOS. `docker/build.sh` builds the container from
+`docker/Containerfile` and passes all options through:
+
+```sh
+# Linux (Debian/Ubuntu)
+sudo apt install podman
+# macOS
+brew install podman
+podman machine init && podman machine start   # once
+
+docker/build.sh -a pi-usb -p 'my-wifi-password' -c CZ -O
+```
+
+- The repository is mounted into the container and the result lands in
+  `work/` as usual. Paths for `-i`/`-o`/`-w` must be inside the repository,
+  relative to its root, e.g. `docker/build.sh -i work/my-image.img.xz`.
+- Packages are always installed on the Pi's first boot (`-n`), the chroot
+  does not work in a container. Set up Wi-Fi in Imager.
+- `CONTAINER_ENGINE=docker docker/build.sh ...` uses Docker instead.
+
+## Where the images come from
+
+By default the script downloads the **latest Raspberry Pi OS Lite (32-bit)**
+from the official Raspberry Pi server:
+
+| What | URL |
+|------|-----|
+| Latest Lite 32-bit (default) | <https://downloads.raspberrypi.com/raspios_lite_armhf_latest> (redirects to the newest image) |
+| All Lite 32-bit releases | <https://downloads.raspberrypi.com/raspios_lite_armhf/images/> |
+| Overview of all Raspberry Pi OS variants | <https://www.raspberrypi.com/software/operating-systems/> |
+
+Every image on the server has a `<image>.sha256` file next to it; the script
+downloads it and verifies the image automatically.
+
+Use **Lite 32-bit (armhf)**. The Pi Zero W has an ARMv6 CPU, so 64-bit
+(arm64) images do not boot on it, and the Desktop variants are much bigger and
+not needed for a USB stick. The script is written and tested for the Trixie
+based release (`2026-10-06-raspios-trixie-armhf-lite`).
+
+To build from a specific release, pass its URL with `-u`:
+
+```sh
+./build-image.sh -u https://downloads.raspberrypi.com/raspios_lite_armhf/images/raspios_lite_armhf-2026-10-06/2026-10-06-raspios-trixie-armhf-lite.img.xz
+```
+
+Any URL to a `.img.xz` or `.img` works. If the server does not publish a
+`.sha256` file, give the checksum with `-s <sha256>`, otherwise the script
+warns that the image is not verified. An image you already have locally can
+be used with `-i FILE` (optionally with `-s`).
+
+Downloads are kept in `work/` and reused by later builds.
+
+## Options
+
+```
+./build-image.sh [options]
+```
+
+| Option | Meaning | Default |
+|--------|---------|---------|
+| `-u URL` | download this image instead of the latest Lite 32-bit | latest Lite armhf |
+| `-i FILE` | use a local image (`.img.xz` or `.img`) | |
+| `-s HASH` | expected sha256 of the image | taken from `URL.sha256` |
+| `-r SIZE` | size of the system (root) partition, the rest of the card becomes the USB drive | `3G` |
+| `-a SSID` | run a Wi-Fi access point with this name | off |
+| `-p PASS` | WPA2 password of the access point (8–63 characters) | |
+| `-c CC` | Wi-Fi country code | `CZ` |
+| `-O` | read-only system with a RAM overlay, so the Pi can be unplugged at any time | off |
+| `-o FILE` | output file (must end with `.img.xz`) | `work/<image>-usb-storage.img.xz` |
+| `-w DIR` | work/download directory | `work/` |
+| `-n` | never install packages via chroot (see below) | |
+| `-h` | help | |
+
+Examples:
+
+```sh
+./build-image.sh                                   # USB drive + Samba over your Wi-Fi
+./build-image.sh -a pi-usb -p 'secret123'          # + own access point
+./build-image.sh -a pi-usb -p 'secret123' -O       # + read-only system
+./build-image.sh -r 4G -i ~/Downloads/raspios.img.xz
+```
+
+### Packages: on the PC or on the Pi
+
+The Pi needs a few extra packages (Samba, python3-watchdog, and with `-a`/`-O`
+dnsmasq-base and overlayroot). There are two ways to get them:
+
+- **On the Pi on first boot (default).** Needs internet on the first boot, so
+  set up a Wi-Fi client in Raspberry Pi Imager. Takes a while on a Zero W.
+- **In the image on the PC.** Run the script with `sudo` and have qemu
+  installed (`sudo apt install qemu-user-static binfmt-support`); the packages
+  are then installed in a chroot during the build and the first boot needs
+  no internet. Skip with `-n`.
+
+## Flashing and first boot
+
+1. Open Raspberry Pi Imager, choose *Raspberry Pi Zero W*, then
+   *Choose OS → Use custom* and select the `.img.xz`.
+2. In *OS customisation* set user name and password and enable SSH.
+   Set up your Wi-Fi network as well if the packages are installed on the
+   Pi (the default).
+   Without Imager: `xz -dc work/*-usb-storage.img.xz | sudo dd of=/dev/sdX bs=4M status=progress`.
+3. Put the card into the Pi and connect it to the computer with the
+   **data micro-USB port** (the one marked *USB*, not *PWR*); it is powered
+   through it.
+4. Wait. The first boot takes several minutes (longer when packages are
+   installed on the Pi). With `-O` the Pi reboots once at the end.
+
+What the first boot does (`usb-storage-setup.service`):
+
+1. grows the root partition to `-r` (default 3G),
+2. installs missing packages,
+3. creates the USB drive partition in the rest of the card (FAT32, label
+   `USBDISK`), mounts it at `/mnt/usb_share` and shares it via Samba,
+4. with `-a`: switches Wi-Fi to the access point,
+5. with `-O`: enables the read-only overlay and reboots.
+
+## Using the device
+
+- **USB:** the computer sees a USB drive `USBDISK`. It is **read-only** for
+  the computer, so the Pi and the computer never write at the same time.
+- **Samba:** write files to `\\<pi>\usb` (Windows) or `smb://<pi>/usb`
+  (Linux/macOS), guest access. About 30 s after the last change the Pi
+  re-attaches the drive so the computer sees the new files.
+- **Access point (`-a`):** join the Wi-Fi network you named, the Pi is at
+  `192.168.4.1` (SSH and Samba). The Pi has no internet in this mode; for
+  updates run `sudo nmcli connection down usb-storage-ap` (from the serial
+  console or USB keyboard, the SSH connection over the AP goes down with it);
+  the Pi then joins the Wi-Fi network set up in Imager, and after a reboot it
+  is an access point again.
+- **Read-only system (`-O`):** everything written to the system lives in RAM
+  and is gone after a reboot, so unplugging cannot break the system. The USB
+  drive partition is not part of the overlay and keeps its data; a file being
+  written at the moment of unplugging can still be lost (`fsck` repairs the
+  FAT on the next boot). To change the system:
+
+  ```sh
+  sudo usb-storage-overlay status
+  sudo usb-storage-overlay off   # reboots writable: apt upgrade, edit configs, ...
+  sudo usb-storage-overlay on    # reboots back to read-only
+  ```
+
+Settings live in `/etc/usb-storage.conf` (label, mount point, delay before
+re-attaching, read-only USB, ...).
+
+## How it works
+
+SD card layout after the first boot:
+
+```
+| boot (FAT, 512M) | root (ext4, -r, default 3G) | USB drive (FAT32, rest of the card) |
+     mmcblk0p1              mmcblk0p2                       mmcblk0p3
+```
+
+The script never shrinks a mounted filesystem (not possible with ext4). On the
+PC it only edits the image file (no mounting, no root):
+
+- disables the stock first-boot resize that would give the whole card to
+  root: `resize` in `cmdline.txt`, `rpi-resize.service` (masked) and
+  cloud-init `growpart`/`resize_rootfs`,
+- gives the image a new random disk id (PARTUUID),
+- enables USB device mode (`dtoverlay=dwc2,dr_mode=peripheral`, `dwc2` module),
+- installs the files from `rootfs/` and enables the services,
+- with `-a`: adds a NetworkManager AP connection and sets the country code,
+- sets swap to zram only (the stock swap file would fill the small root and
+  cannot work on the read-only overlay),
+- if `-r` is smaller than the stock root partition (2.1G), shrinks it
+  offline; a bigger size is grown on the Pi (growing a mounted ext4 is safe),
+- compresses the result with xz.
+
+The USB drive is exported by `g_mass_storage` from `usb-share.service`
+(`/usr/local/sbin/usb-share-watch`).
+
+Repository layout:
+
+| Path | What |
+|------|------|
+| `build-image.sh` | builds the image on the PC |
+| `docker/build.sh`, `docker/Containerfile` | runs `build-image.sh` in a podman container |
+| `rootfs/` | files copied into the image |
+| `rootfs/usr/local/sbin/usb-storage-setup` | first-boot setup |
+| `rootfs/usr/local/sbin/usb-share-watch` | exports the drive via USB, re-attaches after changes |
+| `rootfs/usr/local/sbin/usb-storage-overlay` | turns the read-only overlay on/off |
+| `rootfs/etc/usb-storage.conf` | settings on the Pi |
+| `rpi-usb.sh` | the original script (legacy, see below) |
+
+## Troubleshooting
+
+On the Pi:
+
+```sh
+lsblk                                   # p2 = root size, p3 = rest of the card
+journalctl -u usb-storage-setup         # what the first boot did
+systemctl status usb-share              # USB export
+usb-storage-overlay status
+nmcli connection show                   # Wi-Fi / access point
+```
+
+- **The setup did not finish** (e.g. no internet for packages): fix the cause
+  and reboot, the setup runs again until it succeeds.
+- **"not enough free space behind the root partition"**: the root partition
+  took the whole card, the stock resize was not disabled. Rebuild the image
+  and report the Raspberry Pi OS version.
+- **The computer does not see the drive:** use the data port and a data
+  cable (some cables only charge).
+
+## rpi-usb.sh (legacy)
+
+The original script, run on the Pi itself; it stores the disk as an image
+file on the root filesystem. Written for older Raspberry Pi OS releases
+(on Trixie it writes to the wrong `config.txt` and `pip3 install` is refused).
 
 Q: Why plain bash?
 

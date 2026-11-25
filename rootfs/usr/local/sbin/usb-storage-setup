@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+#
+# First-boot setup: grow the root partition to ROOT_SIZE, create the USB
+# storage partition in the unallocated space
+# behind it, format it, mount it and share it via Samba.
+# Idempotent, every step is skipped when already done.
+
+set -euo pipefail
+
+# shellcheck source=/dev/null
+. /etc/usb-storage.conf
+
+STATE_DIR=/var/lib/usb-storage
+MIN_FREE_SECTORS=$((64 * 2048))  # 64 MiB
+
+log() { echo "usb-storage-setup: $*"; }
+
+install_packages() {
+    local missing=() pkg
+    for pkg in $PACKAGES; do
+        dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "ok installed" || missing+=("$pkg")
+    done
+    [ ${#missing[@]} -eq 0 ] && return 0
+
+    log "installing ${missing[*]}"
+    for attempt in $(seq 1 30); do
+        if apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"; then
+            return 0
+        fi
+        log "apt failed (attempt ${attempt}), waiting for network"
+        sleep 20
+    done
+    return 1
+}
+
+ROOT_PART=$(findmnt -no SOURCE /)
+ROOT_NAME=$(basename "$ROOT_PART")
+DISK_NAME=$(lsblk -no PKNAME "$ROOT_PART")
+DISK="/dev/${DISK_NAME}"
+ROOT_NUM=$(cat "/sys/class/block/${ROOT_NAME}/partition")
+PART_NUM=$((ROOT_NUM + 1))
+case "$DISK_NAME" in
+    *[0-9]) PART="${DISK}p${PART_NUM}" ;;
+    *)      PART="${DISK}${PART_NUM}" ;;
+esac
+
+# Sysfs sizes are always in 512 byte sectors.
+DISK_SECTORS=$(cat "/sys/class/block/${DISK_NAME}/size")
+ROOT_START=$(cat "/sys/class/block/${ROOT_NAME}/start")
+ROOT_SECTORS=$(cat "/sys/class/block/${ROOT_NAME}/size")
+
+# 1. Grow the root partition to ROOT_SIZE (only while it is the last one).
+#    Growing a mounted ext4 is supported, the stock resize does the same.
+TARGET_SECTORS=$(( $(numfmt --from=iec "$ROOT_SIZE") / 512 / 2048 * 2048 ))
+if [ ! -b "$PART" ] && [ "$ROOT_SECTORS" -lt "$TARGET_SECTORS" ]; then
+    if [ $((ROOT_START + TARGET_SECTORS + MIN_FREE_SECTORS)) -gt "$DISK_SECTORS" ]; then
+        log "SD card too small for a ${ROOT_SIZE} root partition plus USB storage"
+        exit 1
+    fi
+    log "growing ${ROOT_PART} to ${ROOT_SIZE}"
+    echo ", ${TARGET_SECTORS}" | sfdisk --no-reread -N "$ROOT_NUM" "$DISK"
+    partx -u -n "$ROOT_NUM" "$DISK"
+    resize2fs "$ROOT_PART"
+    ROOT_SECTORS=$(cat "/sys/class/block/${ROOT_NAME}/size")
+fi
+
+# 2. USB storage partition in the rest of the card. Done before installing
+#    packages, so the card layout is final even without network.
+if [ ! -b "$PART" ]; then
+    # First 1 MiB aligned sector behind the root partition.
+    START=$(( (ROOT_START + ROOT_SECTORS + 2047) / 2048 * 2048 ))
+
+    if [ $((DISK_SECTORS - START)) -lt "$MIN_FREE_SECTORS" ]; then
+        log "not enough free space behind ${ROOT_PART}, was the root partition expanded?"
+        exit 1
+    fi
+
+    log "creating ${PART} (start sector ${START})"
+    # Type c = W95 FAT32 (LBA). Explicit start, otherwise sfdisk could use the
+    # small gap in front of the boot partition.
+    echo "start=${START}, type=c" | sfdisk --append --no-reread "$DISK"
+    partx -a -n "$PART_NUM" "$DISK"
+    udevadm settle
+fi
+
+if [ -z "$(blkid -s TYPE -o value "$PART" || true)" ]; then
+    log "formatting ${PART} as FAT32"
+    mkfs.vfat -F 32 -n "$LABEL" "$PART"
+fi
+
+PARTUUID=$(blkid -s PARTUUID -o value "$PART")
+mkdir -p "$MOUNTPOINT" "$STATE_DIR"
+if ! grep -q "[[:space:]]${MOUNTPOINT}[[:space:]]" /etc/fstab; then
+    log "adding ${MOUNTPOINT} to /etc/fstab"
+    echo "PARTUUID=${PARTUUID} ${MOUNTPOINT} vfat defaults,nofail,flush,umask=000 0 2" >> /etc/fstab
+    systemctl daemon-reload
+fi
+mountpoint -q "$MOUNTPOINT" || mount "$MOUNTPOINT"
+
+echo "/dev/disk/by-partuuid/${PARTUUID}" > "${STATE_DIR}/device"
+
+# 3. Packages. Without network this fails and the remaining steps (and the
+#    package installation) are retried on the next boot.
+install_packages
+apt-get clean
+
+if [ -f /etc/samba/smb.conf ] && ! grep -q '^\[usb\]' /etc/samba/smb.conf; then
+    log "adding [usb] Samba share"
+    cat >> /etc/samba/smb.conf <<EOF
+
+[usb]
+browseable = yes
+path = ${MOUNTPOINT}
+guest ok = yes
+read only = no
+create mask = 777
+EOF
+    systemctl restart smbd.service || true
+fi
+
+if [ "${AP_ENABLE:-0}" = 1 ] && nmcli -t -f NAME connection show | grep -qx usb-storage-ap; then
+    log "switching Wi-Fi to access point"
+    rfkill unblock wlan || true
+    nmcli connection modify usb-storage-ap connection.autoconnect yes
+    nmcli connection up usb-storage-ap || log "access point failed to start, check 'journalctl -u NetworkManager'"
+fi
+
+touch "${STATE_DIR}/setup-done"
+
+if [ "${OVERLAY_ENABLE:-0}" = 1 ] && ! grep -qw 'overlayroot=[^ ]*' /boot/firmware/cmdline.txt; then
+    log "enabling read-only root overlay, rebooting"
+    sync
+    /usr/local/sbin/usb-storage-overlay on
+fi
+
+log "done"

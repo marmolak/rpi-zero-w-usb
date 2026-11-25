@@ -1,0 +1,14 @@
+[Unit]
+Description=Create and mount the USB storage partition (first boot)
+After=network-online.target local-fs.target
+Wants=network-online.target
+ConditionPathExists=!/var/lib/usb-storage/setup-done
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/usb-storage-setup
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

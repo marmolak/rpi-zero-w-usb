@@ -1,0 +1,457 @@
+#!/usr/bin/env bash
+#
+# Build a Raspberry Pi OS (Trixie, armhf Lite) image that turns a Pi Zero W
+# into a USB mass storage device.
+#
+# Everything is done offline on a Linux PC, directly on the image file
+# (debugfs for ext4, mtools for FAT), so no mounting and no root is needed:
+#   1. download the latest Raspberry Pi OS Lite (armhf) and verify its sha256
+#   2. disable the first-boot auto-resize (the root partition would otherwise
+#      take the whole SD card)
+#   3. install the USB storage setup (dwc2 overlay, services, scripts) and
+#      optionally a Wi-Fi access point and a read-only root overlay
+#   4. optionally preinstall packages in a qemu chroot (needs root)
+#   5. compress the result to .img.xz (small, Imager flashes it directly)
+#
+# On first boot the Pi grows the root partition to a fixed size (default 8G)
+# and creates a separate FAT32 partition (p3) in the rest of the card, which
+# it exports via g_mass_storage. Growing ext4 and appending a partition are
+# both safe on a running system, only shrinking is not.
+#
+# Flash the resulting .img with Raspberry Pi Imager ("Use custom"); OS
+# customisation (user, Wi-Fi, SSH) keeps working.
+
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+LATEST_URL="https://downloads.raspberrypi.com/raspios_lite_armhf_latest"
+# Packages the Pi needs. Installed into the image via chroot if run as root
+# with qemu-arm binfmt available, otherwise on first boot (needs network).
+PACKAGES="samba python3-watchdog dosfstools"
+
+ROOT_SIZE="3G"
+WORK_DIR="${SCRIPT_DIR}/work"
+OUTPUT=""
+SOURCE_IMAGE=""
+SOURCE_URL=""
+SOURCE_SHA256=""
+USE_CHROOT=1
+AP_SSID=""
+AP_PASSWORD=""
+AP_ADDRESS="192.168.4.1/24"
+WIFI_COUNTRY="CZ"
+OVERLAY=0
+
+usage() {
+    cat <<EOF
+Usage: $0 [options]
+
+  -r SIZE   size of the root partition, applied on first boot (default:
+            ${ROOT_SIZE}); the rest of the SD card becomes USB storage
+  -o FILE   output image (default: WORK_DIR/<name>-usb-storage.img.xz)
+  -u URL    download this Raspberry Pi OS image (.img.xz or .img) instead of
+            the latest Lite armhf (default: ${LATEST_URL})
+  -s HASH   expected sha256 of the downloaded/local image; without it the
+            checksum is taken from URL.sha256 (if the server provides one)
+  -i FILE   use a local Raspberry Pi OS image (.img.xz or .img)
+  -w DIR    work/download directory (default: ${WORK_DIR})
+  -n        do not install packages via chroot, install them on first boot
+            (the chroot needs root and qemu-user-static)
+
+  -a SSID   run a Wi-Fi access point with this SSID (enabled after first-boot
+            setup; Samba is then reachable at ${AP_ADDRESS%/*})
+  -p PASS   WPA2 password of the access point (8-63 characters)
+  -c CC     Wi-Fi country code (default: ${WIFI_COUNTRY})
+
+  -O        read-only root with a RAM overlay (overlayroot), enabled after
+            first-boot setup, so the Pi can be unplugged at any time;
+            toggle later with 'sudo usb-storage-overlay on|off'
+EOF
+    exit "${1:-0}"
+}
+
+while getopts "r:o:u:s:i:w:na:p:c:Oh" opt; do
+    case "$opt" in
+        r) ROOT_SIZE="$OPTARG" ;;
+        o) OUTPUT="$OPTARG" ;;
+        u) SOURCE_URL="$OPTARG" ;;
+        s) SOURCE_SHA256="$OPTARG" ;;
+        i) SOURCE_IMAGE="$OPTARG" ;;
+        w) WORK_DIR="$OPTARG" ;;
+        n) USE_CHROOT=0 ;;
+        a) AP_SSID="$OPTARG" ;;
+        p) AP_PASSWORD="$OPTARG" ;;
+        c) WIFI_COUNTRY="$OPTARG" ;;
+        O) OVERLAY=1 ;;
+        h) usage 0 ;;
+        *) usage 1 ;;
+    esac
+done
+
+log() { echo -e "\n==> $*"; }
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+[ -z "$SOURCE_URL" ] || [ -z "$SOURCE_IMAGE" ] || die "Use either -u URL or -i FILE, not both."
+if [ -n "$SOURCE_SHA256" ]; then
+    SOURCE_SHA256=$(tr 'A-F' 'a-f' <<< "$SOURCE_SHA256")
+    [[ "$SOURCE_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "Invalid sha256: $SOURCE_SHA256"
+fi
+
+AP_ENABLE=0
+if [ -n "$AP_SSID" ]; then
+    AP_ENABLE=1
+    [ ${#AP_SSID} -le 32 ] || die "SSID is longer than 32 characters."
+    [ ${#AP_PASSWORD} -ge 8 ] && [ ${#AP_PASSWORD} -le 63 ] || die "Access point needs -p PASSWORD with 8-63 characters."
+    case "$AP_SSID$AP_PASSWORD" in *$'\n'*) die "SSID/password must not contain newlines." ;; esac
+    [[ "$WIFI_COUNTRY" =~ ^[A-Z]{2}$ ]] || die "Invalid country code: $WIFI_COUNTRY"
+    # NetworkManager 'shared' mode needs dnsmasq (already in the stock image).
+    PACKAGES="$PACKAGES dnsmasq-base"
+fi
+if [ "$OVERLAY" -eq 1 ]; then
+    PACKAGES="$PACKAGES overlayroot"
+fi
+
+# The chroot needs root, loop devices and qemu-arm registered with the F flag.
+if [ "$USE_CHROOT" -eq 1 ]; then
+    if [ "$(id -u)" -ne 0 ] || ! grep -qs '^flags:.*F' /proc/sys/fs/binfmt_misc/qemu-arm; then
+        USE_CHROOT=0
+    fi
+fi
+
+for cmd in curl sha256sum xz sfdisk e2fsck resize2fs debugfs mcopy mtype truncate numfmt; do
+    command -v "$cmd" >/dev/null || die "Missing tool: $cmd (packages: curl xz-utils fdisk e2fsprogs mtools)"
+done
+
+ROOT_BYTES=$(numfmt --from=iec "$ROOT_SIZE") || die "Invalid root size: $ROOT_SIZE"
+mkdir -p "$WORK_DIR"
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+# --- 1. Download -------------------------------------------------------------
+
+if [ -z "$SOURCE_IMAGE" ]; then
+    # Follow redirects (e.g. *_latest links) to get the real file name.
+    log "Resolving ${SOURCE_URL:-$LATEST_URL}"
+    URL=$(curl -fsSL -o /dev/null -w '%{url_effective}' "${SOURCE_URL:-$LATEST_URL}") \
+        || die "Cannot reach ${SOURCE_URL:-$LATEST_URL}"
+    NAME=$(basename "${URL%%[?#]*}")
+    echo "$URL"
+    case "$NAME" in
+        *.img.xz|*.img) ;;
+        *) die "Unsupported image type '${NAME}', expected .img.xz or .img." ;;
+    esac
+
+    if [ ! -f "${WORK_DIR}/${NAME}" ]; then
+        log "Downloading ${NAME}"
+        curl -fL --retry 3 -o "${WORK_DIR}/${NAME}.part" "$URL"
+        mv "${WORK_DIR}/${NAME}.part" "${WORK_DIR}/${NAME}"
+    else
+        echo "Using already downloaded ${WORK_DIR}/${NAME}"
+    fi
+
+    # Raspberry Pi publishes '<image>.sha256' next to every image.
+    if [ -z "$SOURCE_SHA256" ] && curl -fsSL -o "${TMP}/source.sha256" "${URL%%[?#]*}.sha256" 2>/dev/null; then
+        SOURCE_SHA256=$(awk 'NR == 1 { print tolower($1) }' "${TMP}/source.sha256")
+        [[ "$SOURCE_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "Unexpected content of ${URL%%[?#]*}.sha256"
+    fi
+    SOURCE_IMAGE="${WORK_DIR}/${NAME}"
+fi
+
+[ -f "$SOURCE_IMAGE" ] || die "Image not found: $SOURCE_IMAGE"
+
+if [ -n "$SOURCE_SHA256" ]; then
+    log "Verifying checksum"
+    ACTUAL=$(sha256sum "$SOURCE_IMAGE" | awk '{ print $1 }')
+    if [ "$ACTUAL" != "$SOURCE_SHA256" ]; then
+        die "Checksum mismatch for ${SOURCE_IMAGE}: expected ${SOURCE_SHA256}, got ${ACTUAL}. Delete the file and try again."
+    fi
+    echo "${SOURCE_IMAGE}: OK"
+else
+    echo "WARNING: no checksum available, the image is not verified (use -s SHA256)."
+fi
+BASE=$(basename "$SOURCE_IMAGE")
+BASE=${BASE%.xz}
+BASE=${BASE%.img}
+OUTPUT=${OUTPUT:-"${WORK_DIR}/${BASE}-usb-storage.img.xz"}
+case "$OUTPUT" in
+    *.img.xz) ;;
+    *) die "Output must end with .img.xz: $OUTPUT" ;;
+esac
+# Uncompressed working copy, compressed into OUTPUT at the end.
+IMAGE="${OUTPUT%.xz}"
+
+log "Creating ${IMAGE}"
+case "$SOURCE_IMAGE" in
+    *.xz) xz -dc "$SOURCE_IMAGE" > "$IMAGE" ;;
+    *)    cp "$SOURCE_IMAGE" "$IMAGE" ;;
+esac
+
+# --- 2. Partitions -----------------------------------------------------------
+
+# Start/size (sectors) of partition N, read from the image's partition table.
+part_field() {
+    sfdisk -d "$IMAGE" | awk -v n="$1" -v key="$2" '
+        $1 ~ n"$" && $2 == ":" {
+            for (i = 3; i <= NF; i++) if ($i ~ "^"key"=") { gsub(/[^0-9]/, "", $(i+1)); print $(i+1) }
+        }'
+}
+
+P1_START=$(part_field 1 start)
+P2_START=$(part_field 2 start)
+P2_SIZE=$(part_field 2 size)
+[ -n "$P1_START" ] && [ -n "$P2_START" ] && [ -n "$P2_SIZE" ] || die "Could not read partitions from image."
+# Filesystems are accessed in place: e2fsprogs via '?offset=', mtools via '@@'.
+EXT="${IMAGE}?offset=$((P2_START * 512))"
+FAT="${IMAGE}@@$((P1_START * 512))"
+
+log "Checking root filesystem"
+e2fsck -fp "$EXT" || [ $? -le 1 ] || die "e2fsck failed."
+
+# A root smaller than the stock one is shrunk here, offline (shrinking a
+# mounted ext4 is not possible). A bigger one is grown on first boot.
+ROOT_TARGET=$(( ROOT_BYTES / 512 / 2048 * 2048 ))
+if [ "$ROOT_TARGET" -lt "$P2_SIZE" ]; then
+    log "Shrinking root partition to ${ROOT_SIZE}"
+    # resize2fs truncates a regular file to the new size and ignores the
+    # offset, so shrink a separate copy of the partition and put it back.
+    ROOT_IMG="${IMAGE}.root"
+    dd if="$IMAGE" of="$ROOT_IMG" bs=4M iflag=skip_bytes,count_bytes \
+        skip=$((P2_START * 512)) count=$((P2_SIZE * 512)) status=none
+    # -f: the minimum size estimate of resize2fs is very conservative (it
+    # refuses anything below the stock size); if the data really does not
+    # fit, resize2fs fails and the e2fsck below catches any damage.
+    resize2fs -f "$ROOT_IMG" "${ROOT_TARGET}s" || { rm -f "$ROOT_IMG"; die "Cannot shrink root to ${ROOT_SIZE}, use a bigger -r."; }
+    e2fsck -fn "$ROOT_IMG" >/dev/null || { rm -f "$ROOT_IMG"; die "Root filesystem check failed after shrinking, use a bigger -r."; }
+    truncate -s $((P2_START * 512)) "$IMAGE"
+    cat "$ROOT_IMG" >> "$IMAGE"
+    rm -f "$ROOT_IMG"
+    [ "$(stat -c %s "$IMAGE")" -eq $(( (P2_START + ROOT_TARGET) * 512 )) ] || die "Unexpected image size after shrinking."
+    echo ", ${ROOT_TARGET}" | sfdisk --no-reread --no-tell-kernel -q -N 2 "$IMAGE"
+fi
+
+# Every card flashed from the stock image has the same disk id; give this
+# image its own one (the stock first-boot resize normally does this).
+OLD_DISKID=$(sfdisk --disk-id "$IMAGE")
+OLD_DISKID=${OLD_DISKID#0x}
+NEW_DISKID=$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')
+sfdisk --disk-id "$IMAGE" "0x${NEW_DISKID}" >/dev/null
+
+# --- Helpers for editing files inside the image ------------------------------
+
+DEBUGFS_SCRIPT="${TMP}/debugfs.cmds"
+: > "$DEBUGFS_SCRIPT"
+
+# Queue a debugfs command; all queued commands run in one go by ext_flush.
+ext_cmd() { printf '%s\n' "$*" >> "$DEBUGFS_SCRIPT"; }
+
+ext_flush() {
+    [ -s "$DEBUGFS_SCRIPT" ] || return 0
+    local out
+    out=$(debugfs -w -f "$DEBUGFS_SCRIPT" "$EXT" 2>&1)
+    # 'rm'/'mkdir' of missing/existing entries are expected, anything else is not.
+    if echo "$out" | grep -v -e '^debugfs ' -e '^debugfs: ' -e '^Allocated inode: ' \
+            -e 'File not found by ext2_lookup' -e 'Ext2 directory already exists' \
+            -e 'ext2fs_mkdir: Ext2 directory already exists' | grep -q .; then
+        echo "$out" >&2
+        die "debugfs failed."
+    fi
+    : > "$DEBUGFS_SCRIPT"
+}
+
+ext_get() { debugfs -R "dump -p $1 $2" "$EXT" 2>/dev/null; [ -f "$2" ] || die "Not found in image: $1"; }
+
+ext_exists() { debugfs -R "stat $1" "$EXT" 2>&1 | grep -q '^Inode:'; }
+
+# ext_mkdir /a/b/c  (like mkdir -p, owned by root)
+ext_mkdir() {
+    local path="" part
+    local IFS=/
+    for part in ${1#/}; do
+        path="${path}/${part}"
+        ext_cmd "mkdir ${path}"
+    done
+}
+
+# ext_put LOCAL_FILE IMAGE_PATH MODE  (owned by root)
+ext_put() {
+    ext_cmd "rm $2"
+    # 'write' only takes a name in the current directory.
+    ext_cmd "cd $(dirname "$2")"
+    ext_cmd "write $1 $(basename "$2")"
+    ext_cmd "cd /"
+    ext_cmd "sif $2 mode 0100$3"
+    ext_cmd "sif $2 uid 0"
+    ext_cmd "sif $2 gid 0"
+}
+
+# ext_symlink IMAGE_PATH TARGET
+ext_symlink() {
+    ext_cmd "rm $1"
+    ext_cmd "symlink $1 $2"
+    ext_cmd "sif $1 uid 0"
+    ext_cmd "sif $1 gid 0"
+}
+
+fat_get() { mcopy -n -i "$FAT" "::/$1" "$2"; }
+fat_put() { mcopy -o -i "$FAT" "$1" "::/$2"; }
+
+# --- 3. System configuration -------------------------------------------------
+
+fat_get cmdline.txt "${TMP}/cmdline.txt"
+fat_get config.txt "${TMP}/config.txt"
+ext_get /etc/fstab "${TMP}/fstab"
+
+log "Disabling first-boot auto-resize"
+# Trixie triggers the resize with a 'resize' token on the kernel command line
+# (handled by rpi-resize.service); cloud-init has its own growpart/resizefs.
+sed -i -E 's/(^| )resize( |$)/\1/; s/ +$//' "${TMP}/cmdline.txt"
+ext_symlink /etc/systemd/system/rpi-resize.service /dev/null
+cat > "${TMP}/99-usb-storage.cfg" <<'EOF'
+# Keep the root partition at its fixed size, the rest of the card is USB storage.
+growpart:
+  mode: "off"
+resize_rootfs: false
+EOF
+ext_mkdir /etc/cloud/cloud.cfg.d
+ext_put "${TMP}/99-usb-storage.cfg" /etc/cloud/cloud.cfg.d/99-usb-storage.cfg 644
+
+log "Updating disk id ${OLD_DISKID} -> ${NEW_DISKID}"
+sed -i "s/${OLD_DISKID}/${NEW_DISKID}/g" "${TMP}/cmdline.txt" "${TMP}/fstab"
+grep -q "PARTUUID=${NEW_DISKID}-02" "${TMP}/cmdline.txt" || die "cmdline.txt does not use the expected PARTUUID."
+ext_put "${TMP}/fstab" /etc/fstab 644
+
+log "Enabling USB gadget mode (dwc2)"
+printf '\n[all]\ndtoverlay=dwc2,dr_mode=peripheral\n' >> "${TMP}/config.txt"
+echo "dwc2" > "${TMP}/modules-usb-storage.conf"
+ext_put "${TMP}/modules-usb-storage.conf" /etc/modules-load.d/usb-storage.conf 644
+
+log "Installing USB storage files"
+while IFS= read -r -d '' dir; do
+    ext_mkdir "/${dir#./}"
+done < <(cd "${SCRIPT_DIR}/rootfs" && find . -mindepth 1 -type d -print0)
+while IFS= read -r -d '' file; do
+    src="${SCRIPT_DIR}/rootfs/${file#./}"
+    if [ "$file" = ./etc/usb-storage.conf ]; then
+        sed -e "s/^PACKAGES=.*/PACKAGES=\"${PACKAGES}\"/" \
+            -e "s/^ROOT_SIZE=.*/ROOT_SIZE=\"${ROOT_SIZE}\"/" \
+            -e "s/^AP_ENABLE=.*/AP_ENABLE=${AP_ENABLE}/" \
+            -e "s/^OVERLAY_ENABLE=.*/OVERLAY_ENABLE=${OVERLAY}/" \
+            "$src" > "${TMP}/usb-storage.conf"
+        src="${TMP}/usb-storage.conf"
+    fi
+    case "$file" in
+        ./usr/local/sbin/*) mode=755 ;;
+        *)                  mode=644 ;;
+    esac
+    ext_put "$src" "/${file#./}" "$mode"
+done < <(cd "${SCRIPT_DIR}/rootfs" && find . -type f -print0)
+for unit in usb-storage-setup.service usb-share.service; do
+    ext_symlink "/etc/systemd/system/multi-user.target.wants/${unit}" "/etc/systemd/system/${unit}"
+done
+
+if [ "$AP_ENABLE" -eq 1 ]; then
+    log "Configuring Wi-Fi access point '${AP_SSID}' (${WIFI_COUNTRY})"
+    # Regulatory domain; without a country the Pi keeps Wi-Fi blocked.
+    sed -i -E "s/ ?cfg80211\.ieee80211_regdom=[A-Z]{2}//; 1 s/\$/ cfg80211.ieee80211_regdom=${WIFI_COUNTRY}/" "${TMP}/cmdline.txt"
+    echo 0 > "${TMP}/rfkill-0"
+    while read -r name; do
+        ext_put "${TMP}/rfkill-0" "/var/lib/systemd/rfkill/${name}" 644
+    done < <(debugfs -R "ls -p /var/lib/systemd/rfkill" "$EXT" 2>/dev/null | awk -F/ '$6 ~ /wlan$/ { print $6 }')
+
+    # Created with autoconnect off: first boot may still need the Wi-Fi client
+    # from Imager to install packages, usb-storage-setup switches to the AP
+    # when it is done.
+    cat > "${TMP}/ap.nmconnection" <<EOF
+[connection]
+id=usb-storage-ap
+uuid=$(cat /proc/sys/kernel/random/uuid)
+type=wifi
+interface-name=wlan0
+autoconnect=false
+autoconnect-priority=100
+
+[wifi]
+mode=ap
+ssid=${AP_SSID}
+band=bg
+channel=6
+
+[wifi-security]
+key-mgmt=wpa-psk
+proto=rsn
+pairwise=ccmp
+group=ccmp
+psk=${AP_PASSWORD}
+
+[ipv4]
+method=shared
+address1=${AP_ADDRESS}
+
+[ipv6]
+method=disabled
+EOF
+    ext_mkdir /etc/NetworkManager/system-connections
+    ext_put "${TMP}/ap.nmconnection" /etc/NetworkManager/system-connections/usb-storage-ap.nmconnection 600
+fi
+
+fat_put "${TMP}/cmdline.txt" cmdline.txt
+fat_put "${TMP}/config.txt" config.txt
+ext_flush
+
+log "Checking filesystem"
+e2fsck -fn "$EXT" >/dev/null || die "Root filesystem check failed after editing."
+
+# --- 4. Packages (optional, needs root + qemu-arm binfmt) --------------------
+
+if [ "$USE_CHROOT" -eq 1 ]; then
+    log "Installing packages in chroot: ${PACKAGES}"
+    MNT="${TMP}/mnt"
+    mkdir -p "$MNT"
+    LOOP=$(losetup --show -f -P "$IMAGE")
+    chroot_cleanup() {
+        set +e
+        rm -f "${MNT}/usr/sbin/policy-rc.d"
+        [ -e "${MNT}/etc/resolv.conf.usb-storage" ] && mv -f "${MNT}/etc/resolv.conf.usb-storage" "${MNT}/etc/resolv.conf"
+        umount -R "$MNT"
+        losetup -d "$LOOP"
+        rm -rf "$TMP"
+    }
+    trap chroot_cleanup EXIT
+
+    for _ in 1 2 3 4 5; do [ -b "${LOOP}p2" ] && break; sleep 1; done
+    mount "${LOOP}p2" "$MNT"
+    mount "${LOOP}p1" "${MNT}/boot/firmware"
+    mount --bind /dev "${MNT}/dev"
+    mount --bind /dev/pts "${MNT}/dev/pts"
+    mount -t proc proc "${MNT}/proc"
+    mount -t sysfs sysfs "${MNT}/sys"
+    mv "${MNT}/etc/resolv.conf" "${MNT}/etc/resolv.conf.usb-storage"
+    cp -L /etc/resolv.conf "${MNT}/etc/resolv.conf"
+    # Do not start services inside the chroot.
+    printf '#!/bin/sh\nexit 101\n' > "${MNT}/usr/sbin/policy-rc.d"
+    chmod 755 "${MNT}/usr/sbin/policy-rc.d"
+
+    chroot "$MNT" /usr/bin/env DEBIAN_FRONTEND=noninteractive sh -c \
+        "apt-get update && apt-get install -y --no-install-recommends ${PACKAGES} && apt-get clean"
+
+    chroot_cleanup
+    trap - EXIT
+else
+    log "Packages will be installed on first boot (network required): ${PACKAGES}"
+    if [ "$AP_ENABLE" -eq 1 ]; then
+        echo "NOTE: configure a Wi-Fi client in Raspberry Pi Imager for the first boot;"
+        echo "      the access point starts after the packages are installed."
+    fi
+fi
+
+# --- 5. Compress -------------------------------------------------------------
+
+log "Compressing to ${OUTPUT}"
+xz -T0 -6 -f -c "$IMAGE" > "${OUTPUT}.part"
+mv "${OUTPUT}.part" "$OUTPUT"
+rm -f "$IMAGE"
+(cd "$(dirname "$OUTPUT")" && sha256sum "$(basename "$OUTPUT")" > "$(basename "$OUTPUT").sha256")
+
+log "Done: ${OUTPUT} ($(du -h "$OUTPUT" | cut -f1))"
+echo "Flash it with Raspberry Pi Imager -> 'Use custom' (or: xz -dc ... | dd) and boot the Pi."
+echo "On first boot the root grows to ${ROOT_SIZE} and the rest of the card becomes USB storage."

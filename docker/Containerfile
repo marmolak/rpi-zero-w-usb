@@ -1,0 +1,9 @@
+# Build environment for build-image.sh (~20 MB).
+# Used by docker/build.sh; the repository is mounted at /work.
+# coreutils: build-image.sh uses GNU dd/stat/numfmt options busybox lacks.
+FROM docker.io/library/alpine:3.24
+
+RUN apk add --no-cache \
+        bash coreutils curl e2fsprogs e2fsprogs-extra mtools sfdisk xz
+
+WORKDIR /work
