@@ -120,7 +120,9 @@ its name. If the server does not publish a
 warns that the image is not verified. An image you already have locally can
 be used with `-i FILE` (optionally with `-s`).
 
-Downloads are kept in `work/` and reused by later builds.
+Downloads are kept in `work/` and reused by later builds: the script only
+asks the server where the latest image is and compares the file in `work/`
+with its `.sha256`; a broken or incomplete download is fetched again.
 
 ## Options
 

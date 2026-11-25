@@ -297,34 +297,53 @@ DEBUGFS_SCRIPT="${TMP}/debugfs.cmds"
 
 # --- 1. Download -------------------------------------------------------------
 
+VERIFIED=0
 if [ -z "$SOURCE_IMAGE" ]; then
-    # Follow redirects (e.g. *_latest links) to get the real file name.
-    log "Resolving ${SOURCE_URL:-$LATEST_URL}"
-    URL=$(curl -fsSL -o /dev/null -w '%{url_effective}' "${SOURCE_URL:-$LATEST_URL}") \
-        || die "Cannot reach ${SOURCE_URL:-$LATEST_URL}"
+    SRC_URL="${SOURCE_URL:-$LATEST_URL}"
+    log "Resolving ${SRC_URL}"
+    # Only the redirect target is needed (the *_latest links point to the real
+    # file), so ask with a HEAD request and download nothing. A server that
+    # does not answer HEAD gets the URL as given.
+    if ! URL=$(curl -fsSIL -o /dev/null -w '%{url_effective}' "$SRC_URL"); then
+        curl -fsSL -r 0-0 -o /dev/null "$SRC_URL" || die "Cannot reach ${SRC_URL}"
+        URL="$SRC_URL"
+    fi
     NAME=$(basename "${URL%%[?#]*}")
     [ -n "$NAME" ] && [ "$NAME" != / ] || NAME=image
     echo "$URL"
-
-    if [ ! -f "${WORK_DIR}/${NAME}" ]; then
-        log "Downloading ${NAME}"
-        curl -fL --retry 3 -o "${WORK_DIR}/${NAME}.part" "$URL"
-        mv "${WORK_DIR}/${NAME}.part" "${WORK_DIR}/${NAME}"
-    else
-        echo "Using already downloaded ${WORK_DIR}/${NAME}"
-    fi
 
     # Raspberry Pi publishes '<image>.sha256' next to every image.
     if [ -z "$SOURCE_SHA256" ] && curl -fsSL -o "${TMP}/source.sha256" "${URL%%[?#]*}.sha256" 2>/dev/null; then
         SOURCE_SHA256=$(awk 'NR == 1 { print tolower($1) }' "${TMP}/source.sha256")
         [[ "$SOURCE_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "Unexpected content of ${URL%%[?#]*}.sha256"
     fi
+
+    # Reuse an earlier download if it matches the checksum; a broken or
+    # incomplete one is downloaded again.
     SOURCE_IMAGE="${WORK_DIR}/${NAME}"
+    if [ -f "$SOURCE_IMAGE" ]; then
+        if [ -z "$SOURCE_SHA256" ]; then
+            echo "Using already downloaded ${SOURCE_IMAGE}"
+        elif [ "$(sha256sum "$SOURCE_IMAGE" | awk '{ print $1 }')" = "$SOURCE_SHA256" ]; then
+            echo "Using already downloaded ${SOURCE_IMAGE} (checksum OK)"
+            VERIFIED=1
+        else
+            echo "Already downloaded ${SOURCE_IMAGE} does not match the checksum, downloading it again."
+            rm -f "$SOURCE_IMAGE"
+        fi
+    fi
+    if [ ! -f "$SOURCE_IMAGE" ]; then
+        log "Downloading ${NAME}"
+        curl -fL --retry 3 -o "${SOURCE_IMAGE}.part" "$URL"
+        mv "${SOURCE_IMAGE}.part" "$SOURCE_IMAGE"
+    fi
 fi
 
 [ -f "$SOURCE_IMAGE" ] || die "Image not found: $SOURCE_IMAGE"
 
-if [ -n "$SOURCE_SHA256" ]; then
+if [ "$VERIFIED" -eq 1 ]; then
+    :
+elif [ -n "$SOURCE_SHA256" ]; then
     log "Verifying checksum"
     ACTUAL=$(sha256sum "$SOURCE_IMAGE" | awk '{ print $1 }')
     if [ "$ACTUAL" != "$SOURCE_SHA256" ]; then
