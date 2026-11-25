@@ -50,6 +50,7 @@ AP_PASSWORD=""
 AP_ADDRESS="192.168.4.1/24"
 WIFI_SSID=""
 WIFI_PASSWORD=""
+WIFI_HIDDEN=0
 USER_NAME="usbpi"
 USER_PASSWORD="usbpi"
 SSH_KEY_FILE=""
@@ -90,6 +91,7 @@ Usage: $0 [options]
             the packages, unless they were installed via chroot)
   -P PASS   password of the Wi-Fi network (8-63 characters, WPA2/WPA3
             personal); omit for an open network
+  -X        the Wi-Fi network from -W is hidden (does not broadcast its name)
 
   -a SSID   run a Wi-Fi access point with this SSID (enabled after first-boot
             setup; Samba is then reachable at ${AP_ADDRESS%/*})
@@ -103,7 +105,7 @@ EOF
     exit "${1:-0}"
 }
 
-while getopts "m:r:o:u:s:i:w:nzU:K:k:H:W:P:a:p:c:Oh" opt; do
+while getopts "m:r:o:u:s:i:w:nzU:K:k:H:W:P:Xa:p:c:Oh" opt; do
     case "$opt" in
         m) MODEL="$OPTARG" ;;
         r) ROOT_SIZE="$OPTARG" ;;
@@ -120,6 +122,7 @@ while getopts "m:r:o:u:s:i:w:nzU:K:k:H:W:P:a:p:c:Oh" opt; do
         H) HOST_NAME="$OPTARG" ;;
         W) WIFI_SSID="$OPTARG" ;;
         P) WIFI_PASSWORD="$OPTARG" ;;
+        X) WIFI_HIDDEN=1 ;;
         a) AP_SSID="$OPTARG" ;;
         p) AP_PASSWORD="$OPTARG" ;;
         c) WIFI_COUNTRY="$OPTARG" ;;
@@ -162,6 +165,7 @@ if [ -n "$WIFI_SSID$AP_SSID" ]; then
     [[ "$WIFI_COUNTRY" =~ ^[A-Z]{2}$ ]] || die "Invalid country code: $WIFI_COUNTRY"
 fi
 [ -n "$WIFI_SSID" ] || [ -z "$WIFI_PASSWORD" ] || die "-P needs -W SSID."
+[ -n "$WIFI_SSID" ] || [ "$WIFI_HIDDEN" -eq 0 ] || die "-X needs -W SSID."
 if [ -n "$WIFI_SSID" ]; then
     [ ${#WIFI_SSID} -le 32 ] || die "Wi-Fi SSID is longer than 32 characters."
     if [ -n "$WIFI_PASSWORD" ]; then
@@ -537,6 +541,9 @@ autoconnect=true
 mode=infrastructure
 ssid=$(kf_escape "$WIFI_SSID")
 EOF
+        # A hidden network is not found by scanning, it has to be probed
+        # for by name.
+        [ "$WIFI_HIDDEN" -eq 0 ] || echo "hidden=true"
         if [ -n "$WIFI_PASSWORD" ]; then
             cat <<EOF
 

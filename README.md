@@ -141,6 +141,7 @@ Downloads are kept in `work/` and reused by later builds.
 | `-H NAME` | hostname, the Pi is reachable as `NAME.local` | `usbpi` |
 | `-W SSID` | Wi-Fi network to connect to | |
 | `-P PASS` | password of that Wi-Fi network (WPA2/WPA3 personal, 8–63 characters; omit for an open network) | |
+| `-X` | the `-W` network is hidden (does not broadcast its name) | |
 | `-a SSID` | run a Wi-Fi access point with this name | off |
 | `-p PASS` | WPA2 password of the access point (8–63 characters) | |
 | `-c CC` | Wi-Fi country code (for `-W` and `-a`) | `CZ` |
