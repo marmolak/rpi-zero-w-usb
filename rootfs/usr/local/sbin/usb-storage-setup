@@ -12,6 +12,12 @@ set -euo pipefail
 
 STATE_DIR=/var/lib/usb-storage
 /usr/local/sbin/usb-storage-warn --clear || true
+# Fallback to the rfkill default of build-image.sh: the Wi-Fi country is
+# set, the radio must not stay blocked.
+if [ -n "$(ls /etc/NetworkManager/system-connections/ 2>/dev/null)" ]; then
+    rfkill unblock wlan 2>/dev/null || true
+    nmcli radio wifi on 2>/dev/null || true
+fi
 MIN_FREE_SECTORS=$((64 * 2048))  # 64 MiB
 
 LAST_LOG=""
@@ -35,7 +41,11 @@ trap on_exit EXIT
 network_problem() {
     local ssid reason
     if rfkill list wifi 2>/dev/null | grep 'Soft blocked: yes' >/dev/null; then
-        echo "Wi-Fi is blocked (rfkill): is the Wi-Fi country set (build-image.sh -c)?"
+        echo "Wi-Fi is blocked (rfkill), unblock it: sudo rfkill unblock wlan"
+        return
+    fi
+    if [ "$(nmcli radio wifi 2>/dev/null)" = disabled ]; then
+        echo "Wi-Fi is switched off in NetworkManager, switch it on: sudo nmcli radio wifi on"
         return
     fi
     if ! nmcli -t -f NAME connection show 2>/dev/null | grep -x usb-storage-wifi >/dev/null; then

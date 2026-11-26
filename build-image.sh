@@ -569,8 +569,27 @@ EOF
 configure_wifi_country() {
     local name
     log "Setting Wi-Fi country ${WIFI_COUNTRY}"
-    # Regulatory domain; without a country the Pi keeps Wi-Fi blocked.
+    # Regulatory domain.
     sed -i -E "s/ ?cfg80211\.ieee80211_regdom=[A-Z]{2}//; 1 s/\$/ cfg80211.ieee80211_regdom=${WIFI_COUNTRY}/" "${TMP}/cmdline.txt"
+    # Raspberry Pi OS blocks every radio until a country is set
+    # (/etc/modprobe.d/rfkill_default.conf: default_state=0) and the stock
+    # image has no saved rfkill state for Wi-Fi. The country is set, start
+    # unblocked; this file is read after rfkill_default.conf, so it wins.
+    echo "options rfkill default_state=1" > "${TMP}/rfkill.conf"
+    ext_put "${TMP}/rfkill.conf" /etc/modprobe.d/usb-storage-rfkill.conf 644
+    # NetworkManager has Wi-Fi switched off as well (WirelessEnabled=false in
+    # its state file, like 'nmcli radio wifi off').
+    rm -f "${TMP}/nm.state"
+    debugfs -R "dump /var/lib/NetworkManager/NetworkManager.state ${TMP}/nm.state" "$EXT" >/dev/null 2>&1 || true
+    if [ -s "${TMP}/nm.state" ]; then
+        sed -i 's/^WirelessEnabled=.*/WirelessEnabled=true/' "${TMP}/nm.state"
+        grep -q '^WirelessEnabled=' "${TMP}/nm.state" || echo "WirelessEnabled=true" >> "${TMP}/nm.state"
+    else
+        printf '[main]\nWirelessEnabled=true\n' > "${TMP}/nm.state"
+    fi
+    ext_mkdir /var/lib/NetworkManager
+    ext_put "${TMP}/nm.state" /var/lib/NetworkManager/NetworkManager.state 644
+    # A saved blocked state would still be restored by systemd-rfkill.
     echo 0 > "${TMP}/rfkill-0"
     while read -r name; do
         ext_put "${TMP}/rfkill-0" "/var/lib/systemd/rfkill/${name}" 644
