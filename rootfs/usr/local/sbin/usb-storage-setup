@@ -213,14 +213,38 @@ apt-get clean
 /usr/local/sbin/usb-storage-warn --clear || true
 WARNED=0
 
-if [ -f /etc/samba/smb.conf ] && ! grep -q '^\[usb\]' /etc/samba/smb.conf; then
-    log "adding [usb] Samba share"
+# Samba user with the password of the system user (NT hash from
+# build-image.sh). Windows 11 refuses guest access to shares.
+SAMBA_USER_FILE="${STATE_DIR}/samba-user"
+if [ -f "$SAMBA_USER_FILE" ] && command -v pdbedit >/dev/null; then
+    IFS=: read -r smb_user smb_hash < "$SAMBA_USER_FILE"
+    if smb_uid=$(id -u "$smb_user" 2>/dev/null); then
+        log "adding Samba user ${smb_user}"
+        smb_tmp=$(mktemp)
+        printf '%s:%s:%s:%s:[U          ]:LCT-%08X:\n' "$smb_user" "$smb_uid" \
+            XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX "$smb_hash" "$(date +%s)" > "$smb_tmp"
+        if pdbedit -i "smbpasswd:${smb_tmp}" -e tdbsam >/dev/null; then
+            rm -f "$SAMBA_USER_FILE"
+        else
+            log "adding the Samba user failed"
+        fi
+        rm -f "$smb_tmp"
+    else
+        log "no system user ${smb_user}, Samba user not added"
+    fi
+fi
+
+# The share has the name of the drive (LABEL), what the computer shows for
+# it over USB.
+SHARE="${LABEL:-USBDISK}"
+if [ -f /etc/samba/smb.conf ] && ! grep -Fxiq "[${SHARE}]" /etc/samba/smb.conf; then
+    log "adding [${SHARE}] Samba share"
     cat >> /etc/samba/smb.conf <<EOF
 
-[usb]
+[${SHARE}]
 browseable = yes
 path = ${MOUNTPOINT}
-guest ok = yes
+valid users = ${SAMBA_USER:-usbpi}
 read only = no
 create mask = 777
 EOF

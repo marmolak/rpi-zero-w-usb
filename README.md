@@ -32,7 +32,7 @@ The result is `work/<image>-usb-storage.img` (about 2.7 GB) with a `.sha256`
 next to it. With `-z` it is compressed to `.img.xz` (about 600 MB, to copy
 or share it; compressing takes several minutes). For a **Pi Zero 2 W** add
 `-m zero2` (64-bit image, see [Models](#models)). The Pi then looks like a USB flash drive with its own
-Wi-Fi access point `pi-usb`: join it and copy files to `smb://192.168.4.1/usb`,
+Wi-Fi access point `pi-usb`: join it and copy files to `smb://192.168.4.1/USBDISK`,
 or log in with `ssh usbpi@192.168.4.1`, password `usbpi`.
 
 `-W`/`-P` is your home Wi-Fi, used on the first boot to install the packages;
@@ -237,8 +237,9 @@ removed when the setup succeeds.
 
 - **USB:** the computer sees a USB drive `USBDISK`. It is **read-only** for
   the computer, so the Pi and the computer never write at the same time.
-- **Samba:** write files to `\\<pi>\usb` (Windows) or `smb://<pi>/usb`
-  (Linux/macOS), guest access. About 30 s after the last change the Pi
+- **Samba:** write files to `\\<pi>\USBDISK` (Windows) or `smb://<pi>/USBDISK`
+  (Linux/macOS), log in as `usbpi` with the password `usbpi` (`-U`/`-K`;
+  Windows 11 does not allow guest access). About 30 s after the last change the Pi
   re-attaches the drive so the computer sees the new files. The Pi shows up
   under *Network* in Windows (WS-Discovery, `wsdd-server`) and in the Finder on
   macOS (mDNS, avahi).

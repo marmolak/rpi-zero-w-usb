@@ -295,6 +295,8 @@ check "interactive user dialog disabled"      eq "$(ext_link /etc/systemd/system
 check "hostname is ${HOST_NAME}"              eq "$(ext_cat /etc/hostname)" "$HOST_NAME"
 check "SSH service enabled"                   ext_exists /etc/systemd/system/multi-user.target.wants/ssh.service
 check "SSH password login enabled"            ext_has /etc/ssh/sshd_config.d/50-cloud-init.conf '^PasswordAuthentication yes$'
+# Samba is not installed in the test, the setup keeps the hash for later.
+check "Samba user and password hash ready"    ext_has /var/lib/usb-storage/samba-user "^${USER_NAME}:[0-9A-F]{32}\$"
 
 # --- Second boot (snapshot, the card is not changed) --------------------------
 

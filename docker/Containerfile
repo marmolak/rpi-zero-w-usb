@@ -1,6 +1,8 @@
 # Build environment for build-image.sh (~20 MB).
 # Used by docker/build.sh; the repository is mounted at its host path.
 # coreutils: build-image.sh uses GNU dd/stat/numfmt options busybox lacks.
+# iconv comes with the base image (musl-utils), MD4 for the Samba password
+# hash with openssl's legacy provider.
 FROM docker.io/library/alpine:3.24
 
 RUN apk add --no-cache \

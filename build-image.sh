@@ -82,8 +82,8 @@ Usage: $0 [options]
             (the chroot needs root and qemu-user-static)
 
   -U USER   user name (default: ${USER_NAME}), with sudo
-  -K PASS   password of the user (default: ${USER_PASSWORD}); only its hash is
-            stored in the image
+  -K PASS   password of the user (default: ${USER_PASSWORD}), also for Samba; only
+            its hashes are stored in the image
   -k FILE   SSH public key file for the user (e.g. ~/.ssh/id_ed25519.pub)
   -H NAME   hostname (default: ${HOST_NAME}, reachable as NAME.local)
             SSH is always enabled, with password login.
@@ -291,7 +291,7 @@ if [ "$USE_CHROOT" -eq 1 ] && [ "$(id -u)" -ne 0 ]; then
     USE_CHROOT=0
 fi
 
-for cmd in curl sha256sum sfdisk e2fsck resize2fs debugfs mcopy mtype truncate numfmt openssl; do
+for cmd in curl sha256sum sfdisk e2fsck resize2fs debugfs mcopy mtype truncate numfmt openssl iconv; do
     command -v "$cmd" >/dev/null || die "Missing tool: $cmd (packages: curl xz-utils fdisk e2fsprogs mtools openssl)"
 done
 
@@ -520,6 +520,7 @@ install_rootfs_files() {
                 -e "s/^ROOT_SIZE=.*/ROOT_SIZE=\"${ROOT_SIZE}\"/" \
                 -e "s/^AP_ENABLE=.*/AP_ENABLE=${AP_ENABLE}/" \
                 -e "s/^OVERLAY_ENABLE=.*/OVERLAY_ENABLE=${OVERLAY}/" \
+                -e "s/^SAMBA_USER=.*/SAMBA_USER=\"${USER_NAME}\"/" \
                 "$src" > "${TMP}/usb-storage.conf"
             src="${TMP}/usb-storage.conf"
         fi
@@ -570,6 +571,18 @@ ssh_pwauth: true
 EOF
     } > "${TMP}/user-data"
     fat_put "${TMP}/user-data" user-data
+
+    # Samba cannot use the system password hash, it needs the NT hash (MD4 of
+    # the UTF-16LE password). The setup imports it with pdbedit and deletes
+    # the file.
+    local nt_hash
+    nt_hash=$(printf '%s' "$USER_PASSWORD" | iconv -f UTF-8 -t UTF-16LE \
+        | openssl dgst -md4 -provider legacy -provider default -r 2>/dev/null | cut -d' ' -f1)
+    [[ "$nt_hash" =~ ^[0-9a-f]{32}$ ]] \
+        || die "Cannot compute the Samba password hash (openssl MD4 needs the legacy provider)."
+    printf '%s:%s\n' "$USER_NAME" "${nt_hash^^}" > "${TMP}/samba-user"
+    ext_mkdir /var/lib/usb-storage
+    ext_put "${TMP}/samba-user" /var/lib/usb-storage/samba-user 600
 }
 
 # Needed for both the Wi-Fi client and the access point.

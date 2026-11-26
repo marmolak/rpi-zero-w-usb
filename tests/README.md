@@ -44,7 +44,9 @@ First boot, on a fresh card (default 8G):
 - cloud-init created the user from `build-image.sh` (default `usbpi`, uid
   1000, sudo, the password hash from the build, home directory), disabled the
   interactive user dialog, set the hostname and enabled SSH with password
-  login.
+  login,
+- the Samba password hash of the user is ready for the setup (Samba itself
+  is not installed in the test).
 
 The first boot shows no setup warning and leaves no `USB-STORAGE-WARNING.txt`
 on the boot partition.

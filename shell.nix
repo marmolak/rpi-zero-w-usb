@@ -10,6 +10,8 @@ pkgs.mkShell {
     # The scripts use GNU options of these.
     bash coreutils findutils gawk gnugrep gnused
     curl openssl
+    # iconv (Samba password hash)
+    glibc.bin
     # sfdisk (util-linux), debugfs/e2fsck/resize2fs, mcopy/mtype/minfo
     util-linux e2fsprogs mtools
     # Formats of the source image; xz also for -z.
