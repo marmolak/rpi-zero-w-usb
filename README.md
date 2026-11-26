@@ -236,8 +236,7 @@ removed when the setup succeeds.
 - **Read-only system (`-O`):** everything written to the system lives in RAM
   and is gone after a reboot, so unplugging cannot break the system. The USB
   drive partition is not part of the overlay and keeps its data; a file being
-  written at the moment of unplugging can still be lost (`fsck` repairs the
-  FAT on the next boot). To change the system:
+  written at the moment of unplugging can still be lost. To change the system:
 
   ```sh
   sudo usb-storage-overlay status
