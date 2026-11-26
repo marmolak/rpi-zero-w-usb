@@ -184,7 +184,7 @@ Examples:
 ### Packages: on the PC or on the Pi
 
 The Pi needs a few extra packages (Samba, wsdd-server, and with `-O` overlayroot;
-inotify-tools, dosfstools and dnsmasq-base for `-a` are already in the
+inotify-tools, dosfstools and dnsmasq-base (DHCP of the access point) are already in the
 stock image and are only checked). There are two ways to get them:
 
 - **On the Pi on first boot (default).** Needs internet on the first boot, so
@@ -244,11 +244,15 @@ removed when the setup succeeds.
   under *Network* in Windows (WS-Discovery, `wsdd-server`) and in the Finder on
   macOS (mDNS, avahi).
 - **Access point (`-a`):** join the Wi-Fi network you named, the Pi is at
-  `192.168.4.1` (SSH and Samba). The Pi has no internet in this mode; for
-  updates run `sudo nmcli connection down usb-storage-ap` (from the serial
-  console or USB keyboard, the SSH connection over the AP goes down with it);
-  the Pi then joins the Wi-Fi network from `-W` (or Imager), and after a reboot it
-  is an access point again.
+  `192.168.4.1` (SSH and Samba), it gives addresses `.10`-`.100`. The Pi
+  has no internet in this mode; for updates run
+  `sudo systemctl stop usb-storage-ap && sudo nmcli device set wlan0 managed yes`
+  (the SSH connection over the AP goes down with it): the Pi then joins the
+  Wi-Fi network from `-W` (or Imager), and after a reboot it is an access
+  point again. The access point runs without NetworkManager
+  (`usb-storage-ap.service`, settings in `/etc/usb-storage-ap.conf`):
+  NetworkManager's access point does not work with the Pi's Wi-Fi chip,
+  clients get "wrong password".
 - **Read-only system (`-O`):** everything written to the system lives in RAM
   and is gone after a reboot, so unplugging cannot break the system. The USB
   drive partition is not part of the overlay and keeps its data; a file being

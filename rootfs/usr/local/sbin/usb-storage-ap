@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+#
+# Wi-Fi access point of the USB drive: wpa_supplicant in AP mode on wlan0
+# (/etc/usb-storage-ap.conf from build-image.sh -a) and dnsmasq for DHCP.
+#
+# Not through NetworkManager: it always offers WPA-PSK-SHA256 next to
+# WPA-PSK, the Pi's Wi-Fi firmware (brcmfmac) builds the beacon itself and
+# the key handshake then does not match the beacon; clients drop the
+# connection and report a wrong password. With WPA-PSK only it works.
+#
+# Started by usb-storage-ap.service once the setup has switched Wi-Fi to the
+# access point (NetworkManager then leaves wlan0 alone).
+
+set -uo pipefail
+
+# shellcheck source=/dev/null
+. /etc/usb-storage.conf
+
+IFACE=wlan0
+CONF=/etc/usb-storage-ap.conf
+ADDR="${AP_ADDRESS:-192.168.4.1/24}"
+IP="${ADDR%/*}"
+NET="${IP%.*}"
+RUN=/run/usb-storage-ap
+
+log() { echo "usb-storage-ap: $*"; }
+
+[ -r "$CONF" ] || { log "${CONF} not found"; exit 1; }
+
+rfkill unblock wlan 2>/dev/null || true
+# NetworkManager reads its unmanaged setting at start; make sure it let go.
+nmcli device set "$IFACE" managed no 2>/dev/null || true
+
+ip addr flush dev "$IFACE"
+ip link set "$IFACE" up
+ip addr add "$ADDR" dev "$IFACE"
+
+# DHCP only (no DNS, port 0), no router: the access point has no internet.
+dnsmasq --keep-in-foreground --interface="$IFACE" --bind-interfaces --except-interface=lo \
+    --port=0 --dhcp-range="${NET}.10,${NET}.100,12h" --dhcp-option=3 --dhcp-option=6 \
+    --dhcp-leasefile="${RUN}/leases" --pid-file="${RUN}/dnsmasq.pid" &
+
+log "access point on ${IFACE}, ${IP}"
+# Stops with the service; systemd then also stops dnsmasq.
+exec wpa_supplicant -i "$IFACE" -D nl80211 -c "$CONF"

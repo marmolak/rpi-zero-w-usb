@@ -278,7 +278,7 @@ if [ -n "$AP_SSID" ]; then
     AP_ENABLE=1
     [ ${#AP_SSID} -le 32 ] || die "SSID is longer than 32 characters."
     [ ${#AP_PASSWORD} -ge 8 ] && [ ${#AP_PASSWORD} -le 63 ] || die "Access point needs -p PASSWORD with 8-63 characters."
-    # NetworkManager 'shared' mode needs dnsmasq (already in the stock image).
+    # The access point uses dnsmasq for DHCP (already in the stock image).
     PACKAGES="$PACKAGES dnsmasq-base"
 fi
 if [ "$OVERLAY" -eq 1 ]; then
@@ -521,6 +521,7 @@ install_rootfs_files() {
                 -e "s/^AP_ENABLE=.*/AP_ENABLE=${AP_ENABLE}/" \
                 -e "s/^OVERLAY_ENABLE=.*/OVERLAY_ENABLE=${OVERLAY}/" \
                 -e "s/^SAMBA_USER=.*/SAMBA_USER=\"${USER_NAME}\"/" \
+                -e "s|^AP_ADDRESS=.*|AP_ADDRESS=\"${AP_ADDRESS}\"|" \
                 "$src" > "${TMP}/usb-storage.conf"
             src="${TMP}/usb-storage.conf"
         fi
@@ -530,7 +531,7 @@ install_rootfs_files() {
         esac
         ext_put "$src" "/${file#./}" "$mode"
     done < <(cd "${SCRIPT_DIR}/rootfs" && find . -type f -print0)
-    for unit in usb-storage-setup.service usb-share.service; do
+    for unit in usb-storage-setup.service usb-share.service usb-storage-ap.service; do
         ext_symlink "/etc/systemd/system/multi-user.target.wants/${unit}" "/etc/systemd/system/${unit}"
     done
 }
@@ -661,37 +662,35 @@ EOF
 # packages, usb-storage-setup switches to the AP when it is done. After that
 # its higher priority wins over the client on every boot.
 configure_access_point() {
+    local ssid_hex psk_hex
     log "Configuring Wi-Fi access point '${AP_SSID}'"
-    cat > "${TMP}/ap.nmconnection" <<EOF
-[connection]
-id=usb-storage-ap
-uuid=$(cat /proc/sys/kernel/random/uuid)
-type=wifi
-interface-name=wlan0
-autoconnect=false
-autoconnect-priority=100
-
-[wifi]
-mode=ap
-ssid=$(kf_escape "$AP_SSID")
-band=bg
-channel=6
-
-[wifi-security]
-key-mgmt=wpa-psk
-proto=rsn
-pairwise=ccmp
-group=ccmp
-psk=$(kf_escape "$AP_PASSWORD")
-
-[ipv4]
-method=shared
-address1=${AP_ADDRESS}
-
-[ipv6]
-method=disabled
+    # wpa_supplicant config for usb-storage-ap (not a NetworkManager profile,
+    # see rootfs/usr/local/sbin/usb-storage-ap). SSID in hex and the PSK
+    # (PBKDF2 of password and SSID, like wpa_passphrase) instead of the
+    # password: no quoting problems and the password is not in the image.
+    ssid_hex=$(printf '%s' "$AP_SSID" | od -An -tx1 | tr -d ' \n')
+    psk_hex=$(openssl kdf -keylen 32 -kdfopt digest:SHA1 \
+        -kdfopt "hexpass:$(printf '%s' "$AP_PASSWORD" | od -An -tx1 | tr -d ' \n')" \
+        -kdfopt "hexsalt:${ssid_hex}" -kdfopt iter:4096 PBKDF2 2>/dev/null | tr -d ':' | tr 'A-F' 'a-f')
+    [[ "$psk_hex" =~ ^[0-9a-f]{64}$ ]] || die "Cannot compute the access point key (openssl kdf PBKDF2)."
+    cat > "${TMP}/ap.conf" <<EOF
+# Access point of the USB drive (usb-storage-ap), written by build-image.sh -a.
+country=${WIFI_COUNTRY}
+network={
+    ssid=${ssid_hex}
+    mode=2
+    frequency=2437
+    key_mgmt=WPA-PSK
+    proto=RSN
+    pairwise=CCMP
+    group=CCMP
+    # No protected management frames (802.11w): brcmfmac cannot set their
+    # key in AP mode ("key setting validation failed").
+    ieee80211w=0
+    psk=${psk_hex}
+}
 EOF
-    ext_put "${TMP}/ap.nmconnection" /etc/NetworkManager/system-connections/usb-storage-ap.nmconnection 600
+    ext_put "${TMP}/ap.conf" /etc/usb-storage-ap.conf 600
 }
 
 fat_get cmdline.txt "${TMP}/cmdline.txt"
