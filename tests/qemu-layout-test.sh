@@ -28,13 +28,16 @@ BOOT_TIMEOUT=1800
 SOURCE_IMAGE=""
 BUILT_IMAGE=""
 MODEL="zero"
+USB_FS_ARG=""
 
 usage() {
     cat <<EOF
-Usage: $0 [-m MODEL] [-i STOCK.img.xz | -b BUILT.img[.xz]] [-c CARD_SIZE] [-t SECONDS] [-w DIR]
+Usage: $0 [-m MODEL] [-F FS] [-i STOCK.img.xz | -b BUILT.img[.xz]] [-c CARD_SIZE] [-t SECONDS] [-w DIR]
 
   -m MODEL  zero (Pi Zero W, armhf, default) or zero2 (Pi Zero 2 W, arm64),
             passed to build-image.sh
+  -F FS     file system of the USB drive, fat32 (default) or exfat, passed
+            to build-image.sh (with -b it is read from the image)
   -i FILE   build the test image from this stock Raspberry Pi OS image
             (default: build-image.sh downloads the latest Lite armhf)
   -b FILE   skip the build, test this image made by build-image.sh
@@ -48,9 +51,10 @@ EOF
     exit "${1:-0}"
 }
 
-while getopts "m:i:b:c:t:w:h" opt; do
+while getopts "m:F:i:b:c:t:w:h" opt; do
     case "$opt" in
         m) MODEL="$OPTARG" ;;
+        F) USB_FS_ARG="$OPTARG" ;;
         i) SOURCE_IMAGE="$OPTARG" ;;
         b) BUILT_IMAGE="$OPTARG" ;;
         c) CARD_SIZE="$OPTARG" ;;
@@ -103,6 +107,7 @@ if [ -z "$BUILT_IMAGE" ]; then
     log "Building image with build-image.sh"
     BUILT_IMAGE="${WORK_DIR}/test-usb-storage.img"
     args=(-m "$MODEL" -n -w "$WORK_DIR" -o "$BUILT_IMAGE")
+    [ -n "$USB_FS_ARG" ] && args+=(-F "$USB_FS_ARG")
     [ -n "$SOURCE_IMAGE" ] && args+=(-i "$SOURCE_IMAGE")
     "${REPO_DIR}/build-image.sh" "${args[@]}"
 fi
@@ -141,6 +146,12 @@ ROOT_PARTUUID=$(grep -o 'root=PARTUUID=[^ ]*' "${WORK_DIR}/cmdline.txt" | cut -d
 [ -n "$ROOT_PARTUUID" ] || die "No root=PARTUUID in cmdline.txt."
 ROOT_SIZE=$(debugfs -R "cat /etc/usb-storage.conf" "$EXT" 2>/dev/null | sed -n 's/^ROOT_SIZE="\(.*\)"/\1/p')
 [ -n "$ROOT_SIZE" ] || die "No ROOT_SIZE in /etc/usb-storage.conf, not an image from build-image.sh?"
+USB_FS=$(debugfs -R "cat /etc/usb-storage.conf" "$EXT" 2>/dev/null | sed -n 's/^USB_FS="\(.*\)"/\1/p')
+USB_FS=${USB_FS:-fat32}
+case "$USB_FS" in
+    exfat) FS_NAME=exFAT; FS_PART_TYPE=07; FS_MOUNT=exfat ;;
+    *)     FS_NAME=FAT32; FS_PART_TYPE=0c; FS_MOUNT=vfat ;;
+esac
 # User, password hash and hostname from the cloud-init seed of build-image.sh.
 mcopy -n -i "$FAT" ::/user-data "${WORK_DIR}/user-data"
 USER_NAME=$(sed -n 's/^- name: //p' "${WORK_DIR}/user-data" | head -1)
@@ -275,12 +286,18 @@ if [ -n "$P3_START" ]; then
     P3_FAT="${SD}@@$(( (P3_START + 2048) * 512 ))"
     check "USB drive has a partition table"   eq "$(hex_at $((P3_MBR + 510)) 2)" "55aa"
     check "USB drive partition is active"     eq "$(hex_at $((P3_MBR + 446)) 1)" "80"
-    check "USB drive partition is FAT32 (c)"  eq "$(hex_at $((P3_MBR + 450)) 1)" "0c"
+    check "USB drive partition type ${FS_PART_TYPE} (${FS_NAME})" eq "$(hex_at $((P3_MBR + 450)) 1)" "$FS_PART_TYPE"
     check "USB drive partition starts at 1 MiB" eq "$(hex_at $((P3_MBR + 454)) 4)" "00080000"
-    check "USB drive partition is FAT32"      has 'disk type="FAT32' "$(minfo -i "$P3_FAT" ::)"
-    check "USB drive label is USBDISK"        has 'USBDISK' "$(mlabel -s -i "$P3_FAT" ::)"
+    check "setup formatted it as ${FS_NAME}"  in_log "usb-storage-setup: formatting the USB drive as ${FS_NAME}" "${WORK_DIR}/boot1.log"
+    if [ "$USB_FS" = exfat ]; then
+        # exFAT boot sector: "EXFAT   " at byte 3.
+        check "USB drive file system is exFAT" eq "$(hex_at $(( (P3_START + 2048) * 512 + 3 )) 8)" "4558464154202020"
+    else
+        check "USB drive file system is FAT32" has 'disk type="FAT32' "$(minfo -i "$P3_FAT" ::)"
+        check "USB drive label is USBDISK"    has 'USBDISK' "$(mlabel -s -i "$P3_FAT" ::)"
+    fi
 fi
-check "fstab mounts p3 at /mnt/usb_share"      ext_has /etc/fstab 'PARTUUID=.*-03 /mnt/usb_share vfat loop,offset=1048576,'
+check "fstab mounts p3 at /mnt/usb_share"      ext_has /etc/fstab "PARTUUID=.*-03 /mnt/usb_share ${FS_MOUNT} loop,offset=1048576,"
 check "setup is marked done"                  ext_exists /var/lib/usb-storage/setup-done
 check "stock resize did not run"              not_in_log 'rpi-resize|growpart' "${WORK_DIR}/boot1.log"
 check "no setup warning"                      not_in_log '!!! USB storage setup' "${WORK_DIR}/boot1.log"

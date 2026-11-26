@@ -22,6 +22,7 @@ tests/qemu-layout-test.sh -i raspios.img.xz   # build from a local stock image
 tests/qemu-layout-test.sh -b work/x-usb-storage.img      # test a built image (.img or .img.xz)
 tests/qemu-layout-test.sh -c 16G              # emulated card size (power of 2)
 tests/qemu-layout-test.sh -m zero2            # Pi Zero 2 W (64-bit) image
+tests/qemu-layout-test.sh -F exfat            # USB drive with exFAT
 ```
 
 Takes about 10–15 minutes (the emulated ARMv6 is slow). The output ends with
@@ -38,7 +39,8 @@ First boot, on a fresh card (default 8G):
   `build-image.sh`) and the ext4 fills it and is consistent,
 - p3 starts right behind p2, ends at the end of the card, type `c`,
 - p3 (the USB drive) has its own partition table with one active FAT32
-  partition at 1 MiB, label `USBDISK`,
+  partition at 1 MiB, label `USBDISK` (with `-F exfat`: an exFAT partition,
+  type `07`),
 - `/etc/fstab` mounts p3 at `/mnt/usb_share`, the setup is marked done,
 - the stock Raspberry Pi OS resize did not run,
 - cloud-init created the user from `build-image.sh` (default `usbpi`, uid

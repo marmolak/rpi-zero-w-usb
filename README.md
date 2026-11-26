@@ -160,6 +160,7 @@ with its `.sha256`; a broken or incomplete download is fetched again.
 | `-a SSID` | run a Wi-Fi access point with this name | off |
 | `-p PASS` | WPA2 password of the access point (8–63 characters) | |
 | `-c CC` | Wi-Fi country code (for `-W` and `-a`) | `CZ` |
+| `-F FS` | file system of the USB drive: `fat32` (read by TVs, car radios, printers, ...) or `exfat` (files over 4 GiB; Windows, macOS, Linux and newer devices) | `fat32` |
 | `-O` | read-only system with a RAM overlay and a read-only boot partition, so the Pi can be unplugged at any time | off |
 | `-o FILE` | output file; a name ending with `.xz` implies `-z` | `work/<image>-usb-storage.img` (`.img.xz` with `-z`) |
 | `-z` | compress the output with xz (several minutes, about 4× smaller) | off |
@@ -220,7 +221,7 @@ What the first boot does:
 - `usb-storage-setup.service`:
   1. grows the root partition to `-r` (default 3G),
   2. creates the USB drive partition in the rest of the card (with its own
-     partition table and a FAT32 partition, label `USBDISK`) and mounts it
+     partition table and a FAT32 partition, or exFAT with `-F exfat`, label `USBDISK`) and mounts it
      at `/mnt/usb_share`,
   3. installs missing packages and shares the drive via Samba,
   4. with `-a`: switches Wi-Fi to the access point,

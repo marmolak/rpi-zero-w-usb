@@ -58,6 +58,7 @@ SSH_KEY_FILE=""
 HOST_NAME="usbpi"
 WIFI_COUNTRY="CZ"
 OVERLAY=0
+USB_FS="fat32"
 
 usage() {
     cat <<EOF
@@ -100,6 +101,9 @@ Usage: $0 [options]
   -p PASS   WPA2 password of the access point (8-63 characters)
   -c CC     Wi-Fi country code (default: ${WIFI_COUNTRY})
 
+  -F FS     file system of the USB drive: fat32 (default, what TVs, car
+            radios etc. read) or exfat (files over 4 GiB; Windows, macOS,
+            Linux and newer devices)
   -O        read-only root with a RAM overlay (overlayroot), enabled after
             first-boot setup, so the Pi can be unplugged at any time;
             toggle later with 'sudo usb-storage-overlay on|off'
@@ -107,7 +111,7 @@ EOF
     exit "${1:-0}"
 }
 
-while getopts "m:r:o:u:s:i:w:nzU:K:k:H:W:P:Xa:p:c:Oh" opt; do
+while getopts "m:r:o:u:s:i:w:nzU:K:k:H:W:P:Xa:p:c:F:Oh" opt; do
     case "$opt" in
         m) MODEL="$OPTARG" ;;
         r) ROOT_SIZE="$OPTARG" ;;
@@ -129,6 +133,7 @@ while getopts "m:r:o:u:s:i:w:nzU:K:k:H:W:P:Xa:p:c:Oh" opt; do
         p) AP_PASSWORD="$OPTARG" ;;
         c) WIFI_COUNTRY="$OPTARG" ;;
         O) OVERLAY=1 ;;
+        F) USB_FS="$OPTARG" ;;
         h) usage 0 ;;
         *) usage 1 ;;
     esac
@@ -234,6 +239,10 @@ case "$MODEL" in
     zero|zerow|zero-w)    MODEL=zero;  MODEL_NAME="Raspberry Pi Zero W";   LATEST_URL="$LATEST_URL_ARMHF" ;;
     zero2|zero2w|zero2-w) MODEL=zero2; MODEL_NAME="Raspberry Pi Zero 2 W"; LATEST_URL="$LATEST_URL_ARM64" ;;
     *) die "Unknown model '${MODEL}', use -m zero or -m zero2." ;;
+esac
+case "$USB_FS" in
+    fat32|exfat) ;;
+    *) die "Invalid -F '${USB_FS}': fat32 or exfat." ;;
 esac
 [ -z "$SOURCE_URL" ] || [ -z "$SOURCE_IMAGE" ] || die "Use either -u URL or -i FILE, not both."
 if [ -n "$SOURCE_SHA256" ]; then
@@ -522,6 +531,7 @@ install_rootfs_files() {
                 -e "s/^OVERLAY_ENABLE=.*/OVERLAY_ENABLE=${OVERLAY}/" \
                 -e "s/^SAMBA_USER=.*/SAMBA_USER=\"${USER_NAME}\"/" \
                 -e "s|^AP_ADDRESS=.*|AP_ADDRESS=\"${AP_ADDRESS}\"|" \
+                -e "s/^USB_FS=.*/USB_FS=\"${USB_FS}\"/" \
                 "$src" > "${TMP}/usb-storage.conf"
             src="${TMP}/usb-storage.conf"
         fi
