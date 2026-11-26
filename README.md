@@ -212,6 +212,13 @@ What the first boot does:
   4. with `-a`: switches Wi-Fi to the access point,
   5. with `-O`: enables the read-only overlay and reboots.
 
+When a step fails (most often: no internet for the packages), the setup
+says why, for example *Cannot connect to Wi-Fi 'MyNet': wrong password?*.
+The warning is shown on the screen (HDMI), above the login prompt, after
+logging in (console and SSH) and in `USB-STORAGE-WARNING.txt` on the boot
+partition, which any computer can read from the SD card. The file is
+removed when the setup succeeds.
+
 ## Using the device
 
 - **USB:** the computer sees a USB drive `USBDISK`. It is **read-only** for
@@ -305,8 +312,13 @@ usb-storage-overlay status
 nmcli connection show                   # Wi-Fi / access point
 ```
 
-- **The setup did not finish** (e.g. no internet for packages): fix the cause
-  and reboot, the setup runs again until it succeeds.
+- **The setup did not finish** (e.g. no internet for packages): read
+  `USB-STORAGE-WARNING.txt` on the boot partition of the SD card (or the
+  screen), fix the cause and reboot, the setup runs again until it succeeds.
+  The journal is kept in RAM only, it is gone after a power off.
+- **Wrong Wi-Fi password or name:** edit `psk=` or `ssid=` in
+  `/etc/NetworkManager/system-connections/usb-storage-wifi.nmconnection` on
+  the root partition (keep the file mode 600) and boot again.
 - **"not enough free space behind the root partition"**: the root partition
   took the whole card, the stock resize was not disabled. Rebuild the image
   and report the Raspberry Pi OS version.

@@ -46,9 +46,17 @@ First boot, on a fresh card (default 8G):
   interactive user dialog, set the hostname and enabled SSH with password
   login.
 
+The first boot shows no setup warning and leaves no `USB-STORAGE-WARNING.txt`
+on the boot partition.
+
 Second boot (with `-snapshot`, the card is not changed): p3 is mounted from
 fstab, the setup does not run again, the SSH server starts and the login
 prompt shows the hostname.
+
+Third boot: the setup is run again with a package to install (`samba`, one
+apt attempt). Without network it has to fail and show the warning: on the
+console with its cause (no Wi-Fi configured), linked from `/etc/issue.d`
+for the login prompt and in `USB-STORAGE-WARNING.txt` on the boot partition.
 
 ### What it does not check
 

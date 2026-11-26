@@ -239,6 +239,7 @@ eq()         { [ "$1" = "$2" ]; }                       # eq A B
 has()        { grep -Eq -- "$1" <<< "$2"; }             # has REGEX TEXT
 in_log()     { grep -aEq -- "$1" "$2"; }                # in_log REGEX FILE
 not_in_log() { ! grep -aEq -- "$1" "$2"; }              # not_in_log REGEX FILE
+not()        { ! "$@"; }                                # not COMMAND...
 
 # Files in the root filesystem of the emulated card.
 ext_cat()    { debugfs -R "cat $1" "$EXT" 2>/dev/null; }
@@ -282,6 +283,8 @@ fi
 check "fstab mounts p3 at /mnt/usb_share"      ext_has /etc/fstab 'PARTUUID=.*-03 /mnt/usb_share vfat loop,offset=1048576,'
 check "setup is marked done"                  ext_exists /var/lib/usb-storage/setup-done
 check "stock resize did not run"              not_in_log 'rpi-resize|growpart' "${WORK_DIR}/boot1.log"
+check "no setup warning"                      not_in_log '!!! USB storage setup' "${WORK_DIR}/boot1.log"
+check "no warning file on boot partition"     not mdir -i "$FAT" ::/USB-STORAGE-WARNING.txt
 
 log "Checking user, hostname and SSH (cloud-init)"
 check "user ${USER_NAME} exists (uid 1000)"   ext_has /etc/passwd "^${USER_NAME}:x:1000:1000:.*:/home/${USER_NAME}:/bin/bash\$"
@@ -303,6 +306,35 @@ if boot "${WORK_DIR}/boot2.log" "${HOST_NAME} login:" 'Kernel panic|Internal err
     check "SSH server started"                in_log 'Started.*(ssh\.service|OpenBSD Secure Shell)' "${WORK_DIR}/boot2.log"
 else
     echo "  FAIL  second boot"; FAILED=1
+fi
+
+# --- Third boot: packages cannot be installed ---------------------------------
+
+# The setup runs again with a package to install. There is no network in
+# QEMU, so it has to fail and show the warning. Changes the card, the checks
+# above are done.
+log "Third boot (no network for the packages, setup shows a warning)"
+ext_cat /etc/usb-storage.conf | sed 's/^PACKAGES=.*/PACKAGES="samba"/' > "${WORK_DIR}/usb-storage.conf"
+printf 'APT_ATTEMPTS=1\nAPT_RETRY_DELAY=1\n' >> "${WORK_DIR}/usb-storage.conf"
+cat > "${WORK_DIR}/debugfs.cmds" <<EOF
+rm /var/lib/usb-storage/setup-done
+rm /etc/usb-storage.conf
+cd /etc
+write ${WORK_DIR}/usb-storage.conf usb-storage.conf
+sif /etc/usb-storage.conf uid 0
+sif /etc/usb-storage.conf gid 0
+EOF
+debugfs -w -f "${WORK_DIR}/debugfs.cmds" "$EXT" >/dev/null 2>&1
+ext_exists /var/lib/usb-storage/setup-done && die "Could not prepare the third boot."
+WARNING='!!! USB storage setup: Packages not installed \(samba\)'
+if boot "${WORK_DIR}/boot3.log" "${WARNING}"$'\n'"${HOST_NAME} login:" 'Kernel panic|Internal error'; then
+    check "warning on the console"            in_log "$WARNING" "${WORK_DIR}/boot3.log"
+    check "warning names the cause"           in_log 'No Wi-Fi network is configured' "${WORK_DIR}/boot3.log"
+    check "warning above the login prompt"    eq "$(ext_link /etc/issue.d/usb-storage.issue)" "/run/usb-storage/warning.issue"
+    check "warning file on boot partition"    has 'Packages not installed' "$(mtype -i "$FAT" ::/USB-STORAGE-WARNING.txt)"
+    check "setup is not marked done"          not ext_exists /var/lib/usb-storage/setup-done
+else
+    echo "  FAIL  third boot"; FAILED=1
 fi
 
 echo

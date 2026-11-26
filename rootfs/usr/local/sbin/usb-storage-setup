@@ -11,9 +11,65 @@ set -euo pipefail
 . /etc/usb-storage.conf
 
 STATE_DIR=/var/lib/usb-storage
+/usr/local/sbin/usb-storage-warn --clear || true
 MIN_FREE_SECTORS=$((64 * 2048))  # 64 MiB
 
-log() { echo "usb-storage-setup: $*"; }
+LAST_LOG=""
+log() { LAST_LOG="$*"; echo "usb-storage-setup: $*"; }
+
+# Problems are shown on the screen, at the login prompt, over SSH and in a
+# file on the boot partition (usb-storage-warn).
+WARNED=0
+warn() { WARNED=1; /usr/local/sbin/usb-storage-warn "$@" || true; }
+
+on_exit() {
+    local rc=$?
+    if [ "$rc" -ne 0 ] && [ "$WARNED" -eq 0 ]; then
+        warn "Setup failed: ${LAST_LOG:-unknown error} (exit code ${rc})." \
+             "It is tried again on the next boot. Details: journalctl -u usb-storage-setup -b"
+    fi
+}
+trap on_exit EXIT
+
+# Why apt cannot reach the package mirror, in words for the user.
+network_problem() {
+    local ssid reason
+    if rfkill list wifi 2>/dev/null | grep 'Soft blocked: yes' >/dev/null; then
+        echo "Wi-Fi is blocked (rfkill): is the Wi-Fi country set (build-image.sh -c)?"
+        return
+    fi
+    if ! nmcli -t -f NAME connection show 2>/dev/null | grep -x usb-storage-wifi >/dev/null; then
+        echo "No Wi-Fi network is configured (build-image.sh -W/-P), there is no network."
+        return
+    fi
+    ssid=$(nmcli -g 802-11-wireless.ssid connection show usb-storage-wifi 2>/dev/null)
+    if [ "$(nmcli -g GENERAL.STATE connection show usb-storage-wifi 2>/dev/null)" != activated ]; then
+        # Last reason NetworkManager gave for a failed connection on wlan0.
+        reason=$(journalctl -b -u NetworkManager -o cat 2>/dev/null \
+            | sed -n "s/.*device (wlan0): state change: .* -> failed (reason '\([a-z-]*\)'.*/\1/p" | tail -n 1)
+        case "$reason" in
+            no-secrets|supplicant-*)
+                echo "Cannot connect to Wi-Fi '${ssid}': wrong password (build-image.sh -P)?" ;;
+            ssid-not-found)
+                echo "Wi-Fi '${ssid}' not found: wrong name, a hidden network without -X," \
+                     "or 5 GHz only (the Pi Zero has 2.4 GHz only)?" ;;
+            "")
+                echo "Not connected to Wi-Fi '${ssid}' (yet)." ;;
+            *)
+                echo "Cannot connect to Wi-Fi '${ssid}' (NetworkManager: ${reason})." ;;
+        esac
+        return
+    fi
+    if [ -z "$(ip route show default)" ]; then
+        echo "Connected to Wi-Fi '${ssid}', but there is no router (no default route)."
+    elif ! getent hosts archive.raspberrypi.com >/dev/null; then
+        echo "Connected to Wi-Fi '${ssid}', but DNS does not work."
+    elif [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" != yes ]; then
+        echo "Connected to Wi-Fi '${ssid}', but apt fails and the clock is not synchronized (NTP blocked?)."
+    else
+        echo "Connected to Wi-Fi '${ssid}', but apt cannot download the packages."
+    fi
+}
 
 install_packages() {
     local missing=() pkg
@@ -23,13 +79,20 @@ install_packages() {
     [ ${#missing[@]} -eq 0 ] && return 0
 
     log "installing ${missing[*]}"
-    for attempt in $(seq 1 30); do
+    for attempt in $(seq 1 "${APT_ATTEMPTS:-30}"); do
         if apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"; then
             return 0
         fi
         log "apt failed (attempt ${attempt}), waiting for network"
-        sleep 20
+        # Give the Wi-Fi a minute before telling the user.
+        if [ "$attempt" -ge 3 ]; then
+            warn "Cannot install the packages (${missing[*]})." "$(network_problem)" \
+                 "Trying again (attempt ${attempt} of ${APT_ATTEMPTS:-30})."
+        fi
+        sleep "${APT_RETRY_DELAY:-20}"
     done
+    warn "Packages not installed (${missing[*]})." "$(network_problem)" \
+         "Samba, the access point and the USB export wait for them; tried again on the next boot."
     return 1
 }
 
@@ -137,6 +200,8 @@ echo "/dev/disk/by-partuuid/${PARTUUID}" > "${STATE_DIR}/device"
 #    package installation) are retried on the next boot.
 install_packages
 apt-get clean
+/usr/local/sbin/usb-storage-warn --clear || true
+WARNED=0
 
 if [ -f /etc/samba/smb.conf ] && ! grep -q '^\[usb\]' /etc/samba/smb.conf; then
     log "adding [usb] Samba share"
@@ -156,7 +221,12 @@ if [ "${AP_ENABLE:-0}" = 1 ] && nmcli -t -f NAME connection show | grep -qx usb-
     log "switching Wi-Fi to access point"
     rfkill unblock wlan || true
     nmcli connection modify usb-storage-ap connection.autoconnect yes
-    nmcli connection up usb-storage-ap || log "access point failed to start, check 'journalctl -u NetworkManager'"
+    if ! nmcli connection up usb-storage-ap; then
+        log "access point failed to start, check 'journalctl -u NetworkManager'"
+        # The setup is done, nothing would remove the file on the boot partition.
+        warn --runtime "The access point '$(nmcli -g 802-11-wireless.ssid connection show usb-storage-ap)' did not start." \
+             "It starts again on the next boot. Details: journalctl -u NetworkManager -b"
+    fi
 fi
 
 touch "${STATE_DIR}/setup-done"

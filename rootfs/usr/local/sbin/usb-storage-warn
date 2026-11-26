@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+#
+# Show a problem of the first-boot setup everywhere it can be seen without
+# a working network:
+#
+#   - the console (HDMI screen),
+#   - above the login prompt (/etc/issue.d),
+#   - the login message on the console and over SSH (/run/motd.d),
+#   - USB-STORAGE-WARNING.txt on the boot partition, readable on any
+#     computer with the SD card (left out with --runtime),
+#   - the journal.
+#
+#   usb-storage-warn "line" ["line" ...]            # show, replaces the last one
+#   usb-storage-warn --runtime "line" ["line" ...]  # same, not on the boot partition
+#   usb-storage-warn --clear                        # remove
+#
+# Everything except the file on the boot partition lives in /run and is gone
+# after a reboot.
+
+set -uo pipefail
+
+RUN_DIR=/run/usb-storage
+ISSUE="${RUN_DIR}/warning.issue"
+# agetty ignores /run/issue.d when /etc/issue exists, link it from /etc.
+ISSUE_LINK=/etc/issue.d/usb-storage.issue
+MOTD=/run/motd.d/50-usb-storage
+BOOT_FILE=/boot/firmware/USB-STORAGE-WARNING.txt
+
+boot_writable() { findmnt -no OPTIONS /boot/firmware 2>/dev/null | grep -qvw ro; }
+reload_getty()  { agetty --reload >/dev/null 2>&1 || true; }
+
+if [ "${1:-}" = --clear ]; then
+    rm -f "$ISSUE" "$MOTD"
+    if [ -e "$BOOT_FILE" ] && boot_writable; then rm -f "$BOOT_FILE"; fi
+    reload_getty
+    exit 0
+fi
+
+TO_BOOT=1
+if [ "${1:-}" = --runtime ]; then TO_BOOT=0; shift; fi
+[ $# -gt 0 ] || { echo "usage: $0 [--runtime] LINE... | --clear" >&2; exit 2; }
+
+TEXT="!!! USB storage setup: $(printf '%s\n' "$@" | sed '2,$ s/^/!!!   /')"
+
+# The setup calls this on every retry, show a changed message only.
+if [ -f "$ISSUE" ] && [ "$(sed 's/\\\\/\\/g' "$ISSUE")" = "$TEXT" ]; then
+    exit 0
+fi
+
+logger -p user.warning -t usb-storage-setup -- "$(printf '%s\n' "$@" | paste -sd ' ')" 2>/dev/null || true
+
+mkdir -p "$RUN_DIR" /run/motd.d /etc/issue.d
+# Backslashes are escape sequences in issue files.
+printf '%s\n' "$TEXT" | sed 's/\\/\\\\/g' > "$ISSUE"
+[ -L "$ISSUE_LINK" ] || ln -sf "$ISSUE" "$ISSUE_LINK"
+printf '\n%s\n\n' "$TEXT" > "$MOTD"
+reload_getty
+
+printf '\n%s\n\n' "$TEXT" > /dev/console 2>/dev/null || true
+
+if [ "$TO_BOOT" -eq 1 ] && boot_writable; then
+    {
+        printf '%s\n\n' "$TEXT"
+        echo "Written $(date '+%Y-%m-%d %H:%M %Z') (the Pi clock can be wrong without network)."
+        echo "This file is removed when the setup succeeds."
+        echo "Details on the Pi: journalctl -u usb-storage-setup -b"
+    } | sed 's/$/\r/' > "${BOOT_FILE}.tmp" && mv "${BOOT_FILE}.tmp" "$BOOT_FILE"
+    sync -f "$BOOT_FILE" 2>/dev/null || true
+fi
+exit 0
