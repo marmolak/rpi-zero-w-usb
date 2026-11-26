@@ -8,6 +8,9 @@ ConditionPathExists=!/var/lib/usb-storage/setup-done
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/sbin/usb-storage-setup
+# Show the progress on the screen too, the journal is kept in RAM only.
+StandardOutput=journal+console
+StandardError=journal+console
 TimeoutStartSec=infinity
 
 [Install]

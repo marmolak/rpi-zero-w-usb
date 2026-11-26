@@ -212,7 +212,7 @@ What the first boot does:
   4. with `-a`: switches Wi-Fi to the access point,
   5. with `-O`: enables the read-only overlay and reboots.
 
-When a step fails (most often: no internet for the packages), the setup
+The setup shows its progress on the screen (HDMI). When a step fails (most often: no internet for the packages), the setup
 says why, for example *Cannot connect to Wi-Fi 'MyNet': wrong password?*.
 The warning is shown on the screen (HDMI), above the login prompt, after
 logging in (console and SSH) and in `USB-STORAGE-WARNING.txt` on the boot

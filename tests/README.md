@@ -75,7 +75,7 @@ the real image:
 | Change | Why |
 |--------|-----|
 | `PACKAGES=""` in `/etc/usb-storage.conf` | no network, the setup would retry apt for minutes |
-| drop-in for `usb-storage-setup.service`: output to the console, `sync` at the end | the test follows the setup on the serial console |
+| drop-in for `usb-storage-setup.service`: `sync` at the end | the test reads the card right after the boot |
 | `bcm2708-rpi-zero.dtb` instead of `bcm2708-rpi-zero-w.dtb` (`-m zero`), `bcm2710-rpi-cm3.dtb` instead of `bcm2710-rpi-zero-2-w.dtb` (`-m zero2`) | on the Zero W / Zero 2 W the PL011 UART is used by Bluetooth, and the mini UART does not work in QEMU, the console would stay silent |
 | `initcall_blacklist=bcm2835_power_driver_init,...` | QEMU does not emulate the power domain block, the driver crashes the kernel |
 | kernel, initramfs and device tree passed to QEMU directly | QEMU does not run the Raspberry Pi firmware, `config.txt`/`cmdline.txt` are not used |

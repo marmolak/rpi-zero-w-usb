@@ -151,10 +151,10 @@ HOST_NAME=$(sed -n 's/^hostname: //p' "${WORK_DIR}/user-data")
 
 # Test-only changes inside the emulated card:
 #  - no packages (no network in QEMU),
-#  - setup output on the serial console, sync when done.
-log "Applying test-only changes (no packages, setup log on console)"
+#  - sync when the setup is done.
+log "Applying test-only changes (no packages, sync after setup)"
 debugfs -R "cat /etc/usb-storage.conf" "$EXT" 2>/dev/null | sed 's/^PACKAGES=.*/PACKAGES=""/' > "${WORK_DIR}/usb-storage.conf"
-printf '[Service]\nStandardOutput=journal+console\nStandardError=journal+console\nExecStartPost=/bin/sync\n' > "${WORK_DIR}/test.conf"
+printf '[Service]\nExecStartPost=/bin/sync\n' > "${WORK_DIR}/test.conf"
 DROPIN=/etc/systemd/system/usb-storage-setup.service.d
 cat > "${WORK_DIR}/debugfs.cmds" <<EOF
 rm /etc/usb-storage.conf
