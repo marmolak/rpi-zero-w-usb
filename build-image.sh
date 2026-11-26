@@ -34,7 +34,7 @@ LATEST_URL_ARMHF="https://downloads.raspberrypi.com/raspios_lite_armhf_latest"
 LATEST_URL_ARM64="https://downloads.raspberrypi.com/raspios_lite_arm64_latest"
 # Packages the Pi needs. Installed into the image via chroot if run as root
 # with qemu-arm/qemu-aarch64 binfmt available, otherwise on first boot (needs network).
-PACKAGES="samba inotify-tools dosfstools"
+PACKAGES="samba wsdd-server inotify-tools dosfstools"
 
 MODEL="zero"
 ROOT_SIZE="3G"

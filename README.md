@@ -183,7 +183,7 @@ Examples:
 
 ### Packages: on the PC or on the Pi
 
-The Pi needs a few extra packages (Samba, and with `-O` overlayroot;
+The Pi needs a few extra packages (Samba, wsdd-server, and with `-O` overlayroot;
 inotify-tools, dosfstools and dnsmasq-base for `-a` are already in the
 stock image and are only checked). There are two ways to get them:
 
@@ -239,7 +239,9 @@ removed when the setup succeeds.
   the computer, so the Pi and the computer never write at the same time.
 - **Samba:** write files to `\\<pi>\usb` (Windows) or `smb://<pi>/usb`
   (Linux/macOS), guest access. About 30 s after the last change the Pi
-  re-attaches the drive so the computer sees the new files.
+  re-attaches the drive so the computer sees the new files. The Pi shows up
+  under *Network* in Windows (WS-Discovery, `wsdd-server`) and in the Finder on
+  macOS (mDNS, avahi).
 - **Access point (`-a`):** join the Wi-Fi network you named, the Pi is at
   `192.168.4.1` (SSH and Samba). The Pi has no internet in this mode; for
   updates run `sudo nmcli connection down usb-storage-ap` (from the serial
