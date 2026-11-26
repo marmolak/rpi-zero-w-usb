@@ -147,7 +147,7 @@ with its `.sha256`; a broken or incomplete download is fetched again.
 | `-a SSID` | run a Wi-Fi access point with this name | off |
 | `-p PASS` | WPA2 password of the access point (8–63 characters) | |
 | `-c CC` | Wi-Fi country code (for `-W` and `-a`) | `CZ` |
-| `-O` | read-only system with a RAM overlay, so the Pi can be unplugged at any time | off |
+| `-O` | read-only system with a RAM overlay and a read-only boot partition, so the Pi can be unplugged at any time | off |
 | `-o FILE` | output file; a name ending with `.xz` implies `-z` | `work/<image>-usb-storage.img` (`.img.xz` with `-z`) |
 | `-z` | compress the output with xz (several minutes, about 4× smaller) | off |
 | `-w DIR` | work/download directory | `work/` |
@@ -236,11 +236,13 @@ removed when the setup succeeds.
 - **Read-only system (`-O`):** everything written to the system lives in RAM
   and is gone after a reboot, so unplugging cannot break the system. The USB
   drive partition is not part of the overlay and keeps its data; a file being
-  written at the moment of unplugging can still be lost. To change the system:
+  written at the moment of unplugging can still be lost. The boot partition
+  (`config.txt`, `cmdline.txt`) is mounted read-only too (`BOOT_READONLY=0` in
+  `/etc/usb-storage.conf` keeps it writable). To change the system:
 
   ```sh
   sudo usb-storage-overlay status
-  sudo usb-storage-overlay off   # reboots writable: apt upgrade, edit configs, ...
+  sudo usb-storage-overlay off   # reboots writable (also boot): apt upgrade, edit configs, ...
   sudo usb-storage-overlay on    # reboots back to read-only
   ```
 

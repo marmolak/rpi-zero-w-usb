@@ -5,6 +5,8 @@
 # With the overlay on, every change to / lives in RAM only and is gone after
 # a reboot, so pulling the power cannot damage the system. The USB storage
 # partition is not part of the overlay (recurse=0) and stays writable.
+# With BOOT_READONLY=1 (/etc/usb-storage.conf, default) the boot partition is
+# mounted read-only too, like raspi-config does; 'off' makes it writable.
 #
 #   usb-storage-overlay status
 #   usb-storage-overlay on      # reboots
@@ -14,6 +16,11 @@ set -euo pipefail
 
 CMDLINE=/boot/firmware/cmdline.txt
 OPTION="overlayroot=tmpfs:recurse=0"
+BOOT_READONLY=1
+# shellcheck source=/dev/null
+[ -r /etc/usb-storage.conf ] && . /etc/usb-storage.conf
+# The read-only lower layer of overlayroot, the real root filesystem.
+LOWER=/media/root-ro
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
@@ -28,10 +35,48 @@ boot_rw() {
     fi
 }
 
+# fstab of the real root filesystem: with the overlay active, /etc/fstab is
+# the copy in RAM, edit the lower layer (remounted writable for it).
+fstab_edit() {
+    local fstab=/etc/fstab rc=0
+    if active; then
+        fstab="${LOWER}/etc/fstab"
+        mount -o remount,rw "$LOWER"
+    fi
+    "$@" "$fstab" || rc=$?
+    if active; then mount -o remount,ro "$LOWER" || true; fi
+    return "$rc"
+}
+
+# boot_fstab ro|rw FSTAB: mount options of /boot/firmware in FSTAB.
+boot_fstab() {
+    local tmp="${2}.usb-storage"
+    awk -v mode="$1" '
+        $2 == "/boot/firmware" && $1 !~ /^#/ {
+            n = split($4, o, ","); opts = ""
+            for (i = 1; i <= n; i++) if (o[i] != "ro" && o[i] != "rw") opts = opts (opts ? "," : "") o[i]
+            if (mode == "ro") opts = opts (opts ? "," : "") "ro"
+            if (opts == "") opts = "defaults"
+            $4 = opts
+        }
+        { print }' "$2" > "$tmp" && cat "$tmp" > "$2" && rm -f "$tmp"
+}
+
+boot_ro_conf() {
+    awk '$2 == "/boot/firmware" && $1 !~ /^#/ { n = split($4, o, ","); for (i = 1; i <= n; i++) if (o[i] == "ro") f = 1 }
+         END { exit !f }' /etc/fstab
+}
+
 case "${1:-status}" in
     status)
         if active; then echo "overlay: active"; else echo "overlay: inactive"; fi
         if grep -qw "$OPTION" "$CMDLINE"; then echo "next boot: on"; else echo "next boot: off"; fi
+        if findmnt -no OPTIONS /boot/firmware | grep -w ro >/dev/null; then
+            echo "boot partition: read-only"
+        else
+            echo "boot partition: writable"
+        fi
+        if boot_ro_conf; then echo "boot partition next boot: read-only"; else echo "boot partition next boot: writable"; fi
         ;;
     on)
         [ "$(id -u)" -eq 0 ] || die "Run as root."
@@ -48,6 +93,10 @@ case "${1:-status}" in
             lsinitramfs "$INITRD" | grep overlayroot >/dev/null || die "initramfs ${INITRD} does not contain overlayroot."
         fi
         sed -i -E "s/ ?overlayroot=[^ ]*//; 1 s/\$/ ${OPTION}/" "$CMDLINE"
+        if [ "${BOOT_READONLY:-1}" = 1 ]; then
+            fstab_edit boot_fstab ro
+            echo "Boot partition read-only from the next boot."
+        fi
         sync
         # A warning of the setup that the overlay could not be enabled.
         /usr/local/sbin/usb-storage-warn --clear 2>/dev/null || true
@@ -58,8 +107,9 @@ case "${1:-status}" in
         [ "$(id -u)" -eq 0 ] || die "Run as root."
         boot_rw
         sed -i -E "s/ ?overlayroot=[^ ]*//" "$CMDLINE"
+        fstab_edit boot_fstab rw
         sync
-        echo "Overlay disabled, rebooting."
+        echo "Overlay disabled, boot partition writable, rebooting."
         systemctl reboot
         ;;
     *)
