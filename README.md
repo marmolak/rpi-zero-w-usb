@@ -66,6 +66,19 @@ docker/build.sh -a pi-usb -p 'my-ap-password' -W 'MyWifi' -P 'my-wifi-password' 
   `cp ~/.ssh/id_ed25519.pub work/ && docker/build.sh -k work/id_ed25519.pub ...`.
 - `CONTAINER_ENGINE=docker docker/build.sh ...` uses Docker instead.
 
+### With nix-shell
+
+On NixOS or with Nix installed, `shell.nix` provides all tools for the build
+and the QEMU test:
+
+```sh
+nix-shell --run './build-image.sh -a pi-usb -p my-ap-password -W MyWifi -P my-wifi-password -O'
+nix-shell --arg withQemu false     # without QEMU (it is big), build only
+```
+
+The build runs as a normal user, as without Nix. Linux only (the script reads
+`/proc`); on macOS use podman.
+
 ## Models
 
 | `-m` | Board | Image | CPU |
