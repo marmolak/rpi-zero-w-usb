@@ -84,7 +84,7 @@ network_problem() {
 install_packages() {
     local missing=() pkg
     for pkg in $PACKAGES; do
-        dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "ok installed" || missing+=("$pkg")
+        dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep "ok installed" >/dev/null || missing+=("$pkg")
     done
     [ ${#missing[@]} -eq 0 ] && return 0
 
@@ -227,7 +227,8 @@ EOF
     systemctl restart smbd.service || true
 fi
 
-if [ "${AP_ENABLE:-0}" = 1 ] && nmcli -t -f NAME connection show | grep -qx usb-storage-ap; then
+# No 'grep -q' at the end of a pipe (SIGPIPE with pipefail, see usb-storage-overlay).
+if [ "${AP_ENABLE:-0}" = 1 ] && nmcli -t -f NAME connection show | grep -x usb-storage-ap >/dev/null; then
     log "switching Wi-Fi to access point"
     rfkill unblock wlan || true
     nmcli connection modify usb-storage-ap connection.autoconnect yes
@@ -244,7 +245,13 @@ touch "${STATE_DIR}/setup-done"
 if [ "${OVERLAY_ENABLE:-0}" = 1 ] && ! grep -qw 'overlayroot=[^ ]*' /boot/firmware/cmdline.txt; then
     log "enabling read-only root overlay, rebooting"
     sync
-    /usr/local/sbin/usb-storage-overlay on
+    if ! /usr/local/sbin/usb-storage-overlay on; then
+        # The setup is done and does not run again; the drive works without
+        # the overlay. The warning stays until the overlay is enabled.
+        log "read-only overlay not enabled"
+        warn "The read-only overlay was not enabled (see the messages above)." \
+             "The USB drive works without it. Enable it: sudo usb-storage-overlay on"
+    fi
 fi
 
 log "done"

@@ -26,7 +26,7 @@ ISSUE_LINK=/etc/issue.d/usb-storage.issue
 MOTD=/run/motd.d/50-usb-storage
 BOOT_FILE=/boot/firmware/USB-STORAGE-WARNING.txt
 
-boot_writable() { findmnt -no OPTIONS /boot/firmware 2>/dev/null | grep -qvw ro; }
+boot_writable() { findmnt -no OPTIONS /boot/firmware 2>/dev/null | grep -vw ro >/dev/null; }
 reload_getty()  { agetty --reload >/dev/null 2>&1 || true; }
 
 if [ "${1:-}" = --clear ]; then

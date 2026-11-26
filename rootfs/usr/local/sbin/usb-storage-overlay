@@ -17,10 +17,13 @@ OPTION="overlayroot=tmpfs:recurse=0"
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
-active() { grep -qw 'overlayroot=tmpfs[^ ]*' /proc/cmdline && findmnt -no FSTYPE / | grep -qx overlay; }
+# No 'grep -q' at the end of a pipe: it stops reading at the first match, the
+# writer gets SIGPIPE and with pipefail the whole pipe fails although it
+# matched (lsinitramfs prints thousands of lines).
+active() { grep -qw 'overlayroot=tmpfs[^ ]*' /proc/cmdline && findmnt -no FSTYPE / | grep -x overlay >/dev/null; }
 
 boot_rw() {
-    if findmnt -no OPTIONS /boot/firmware | grep -qw ro; then
+    if findmnt -no OPTIONS /boot/firmware | grep -w ro >/dev/null; then
         mount -o remount,rw /boot/firmware
     fi
 }
@@ -32,20 +35,22 @@ case "${1:-status}" in
         ;;
     on)
         [ "$(id -u)" -eq 0 ] || die "Run as root."
-        dpkg-query -W -f='${Status}' overlayroot 2>/dev/null | grep -q "ok installed" \
+        dpkg-query -W -f='${Status}' overlayroot 2>/dev/null | grep "ok installed" >/dev/null \
             || die "overlayroot is not installed: apt install overlayroot"
         boot_rw
         # apt only rebuilds the initramfs of the newest kernel, the Pi Zero
         # boots the ARMv6 one; make sure the running kernel's has the hook
         # (update-initramfs also copies it to /boot/firmware).
         INITRD="/boot/initrd.img-$(uname -r)"
-        if ! lsinitramfs "$INITRD" 2>/dev/null | grep -q overlayroot; then
+        if ! lsinitramfs "$INITRD" 2>/dev/null | grep overlayroot >/dev/null; then
             echo "Rebuilding initramfs for $(uname -r) (takes a few minutes on a Pi Zero)."
             update-initramfs -u -k "$(uname -r)"
-            lsinitramfs "$INITRD" | grep -q overlayroot || die "initramfs ${INITRD} does not contain overlayroot."
+            lsinitramfs "$INITRD" | grep overlayroot >/dev/null || die "initramfs ${INITRD} does not contain overlayroot."
         fi
         sed -i -E "s/ ?overlayroot=[^ ]*//; 1 s/\$/ ${OPTION}/" "$CMDLINE"
         sync
+        # A warning of the setup that the overlay could not be enabled.
+        /usr/local/sbin/usb-storage-warn --clear 2>/dev/null || true
         echo "Overlay enabled, rebooting."
         systemctl reboot
         ;;
