@@ -29,8 +29,12 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 # matched (lsinitramfs prints thousands of lines).
 active() { grep -qw 'overlayroot=tmpfs[^ ]*' /proc/cmdline && findmnt -no FSTYPE / | grep -x overlay >/dev/null; }
 
+# Mounted read-only now. The options are compared whole: 'grep -w ro' also
+# matches errors=remount-ro, which every vfat mount has.
+boot_ro_now() { findmnt -no OPTIONS /boot/firmware | tr ',' '\n' | grep -x ro >/dev/null; }
+
 boot_rw() {
-    if findmnt -no OPTIONS /boot/firmware | grep -w ro >/dev/null; then
+    if boot_ro_now; then
         mount -o remount,rw /boot/firmware
     fi
 }
@@ -71,7 +75,7 @@ case "${1:-status}" in
     status)
         if active; then echo "overlay: active"; else echo "overlay: inactive"; fi
         if grep -qw "$OPTION" "$CMDLINE"; then echo "next boot: on"; else echo "next boot: off"; fi
-        if findmnt -no OPTIONS /boot/firmware | grep -w ro >/dev/null; then
+        if boot_ro_now; then
             echo "boot partition: read-only"
         else
             echo "boot partition: writable"
