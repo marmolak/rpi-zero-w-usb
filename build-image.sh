@@ -176,12 +176,19 @@ ext_flush() {
 ext_get() { debugfs -R "dump -p $1 $2" "$EXT" 2>/dev/null; [ -f "$2" ] || die "Not found in image: $1"; }
 
 # ext_mkdir /a/b/c  (like mkdir -p, owned by root)
+# A new directory gets room in its parent first: when the parent is full,
+# debugfs (e2fsprogs 1.47) writes the new inode and block, then expands the
+# parent and creates the directory again with the same block; the first
+# inode stays behind and e2fsck finds the block claimed twice.
 ext_mkdir() {
     local path="" part
     local IFS=/
     for part in ${1#/}; do
         path="${path}/${part}"
-        ext_cmd "mkdir ${path}"
+        if ! debugfs -R "stat ${path}" "$EXT" 2>&1 | grep '^Inode:' >/dev/null; then
+            ext_cmd "expand_dir $(dirname "$path")"
+            ext_cmd "mkdir ${path}"
+        fi
     done
 }
 
