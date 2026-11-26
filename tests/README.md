@@ -51,7 +51,10 @@ on the boot partition.
 
 Second boot (with `-snapshot`, the card is not changed): p3 is mounted from
 fstab, the setup does not run again, the SSH server starts and the login
-prompt shows the hostname.
+prompt shows the hostname. The USB export watcher (`usb-share-watch`) starts;
+a test unit writes a file to the drive and the watcher has to re-export
+the drive after `REFRESH_DELAY` (set to 2 s for the test). `g_mass_storage`
+itself fails, QEMU has no USB device controller.
 
 Third boot: the setup is run again with a package to install (`samba`, one
 apt attempt). Without network it has to fail and show the warning: on the
@@ -76,6 +79,7 @@ the real image:
 |--------|-----|
 | `PACKAGES=""` in `/etc/usb-storage.conf` | no network, the setup would retry apt for minutes |
 | drop-in for `usb-storage-setup.service`: `sync` at the end | the test reads the card right after the boot |
+| second boot: drop-in for `usb-share.service` (output to the console), a unit that writes a file to the drive, `REFRESH_DELAY=2` | the test sees the watcher re-export the drive |
 | `bcm2708-rpi-zero.dtb` instead of `bcm2708-rpi-zero-w.dtb` (`-m zero`), `bcm2710-rpi-cm3.dtb` instead of `bcm2710-rpi-zero-2-w.dtb` (`-m zero2`) | on the Zero W / Zero 2 W the PL011 UART is used by Bluetooth, and the mini UART does not work in QEMU, the console would stay silent |
 | `initcall_blacklist=bcm2835_power_driver_init,...` | QEMU does not emulate the power domain block, the driver crashes the kernel |
 | kernel, initramfs and device tree passed to QEMU directly | QEMU does not run the Raspberry Pi firmware, `config.txt`/`cmdline.txt` are not used |

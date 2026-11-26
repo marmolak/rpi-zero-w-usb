@@ -298,12 +298,52 @@ check "SSH password login enabled"            ext_has /etc/ssh/sshd_config.d/50-
 
 # --- Second boot (snapshot, the card is not changed) --------------------------
 
-log "Second boot (p3 mounted, setup skipped)"
-if boot "${WORK_DIR}/boot2.log" "${HOST_NAME} login:" 'Kernel panic|Internal error' -snapshot; then
+# Test-only: the USB export watcher logs to the console, a separate unit
+# writes a file to the drive 20 s after the watcher started (a background
+# process of ExecStartPost= would not survive) and the re-export has to
+# come 2 s after the change (g_mass_storage itself fails, QEMU has no USB
+# device controller).
+ext_cat /etc/usb-storage.conf | sed 's/^REFRESH_DELAY=.*/REFRESH_DELAY=2/' > "${WORK_DIR}/usb-storage.conf"
+printf '%s\n' '[Service]' 'StandardOutput=journal+console' 'StandardError=journal+console' \
+    > "${WORK_DIR}/share-test.conf"
+printf '%s\n' '[Unit]' 'Description=QEMU test: write a file to the USB drive' \
+    'After=usb-share.service' 'Requires=usb-share.service' \
+    '[Service]' 'Type=oneshot' 'StandardOutput=journal+console' \
+    "ExecStart=/bin/sh -c 'sleep 20; echo test > /mnt/usb_share/qemu-test.txt && echo \"qemu-test: file written\"'" \
+    > "${WORK_DIR}/qemu-test-write.service"
+SHARE_DROPIN=/etc/systemd/system/usb-share.service.d
+cat > "${WORK_DIR}/debugfs.cmds" <<EOF
+rm /etc/usb-storage.conf
+cd /etc
+write ${WORK_DIR}/usb-storage.conf usb-storage.conf
+sif /etc/usb-storage.conf uid 0
+sif /etc/usb-storage.conf gid 0
+mkdir ${SHARE_DROPIN}
+cd ${SHARE_DROPIN}
+write ${WORK_DIR}/share-test.conf test.conf
+sif ${SHARE_DROPIN}/test.conf uid 0
+sif ${SHARE_DROPIN}/test.conf gid 0
+cd /etc/systemd/system
+write ${WORK_DIR}/qemu-test-write.service qemu-test-write.service
+sif /etc/systemd/system/qemu-test-write.service uid 0
+sif /etc/systemd/system/qemu-test-write.service gid 0
+symlink /etc/systemd/system/multi-user.target.wants/qemu-test-write.service /etc/systemd/system/qemu-test-write.service
+EOF
+debugfs -w -f "${WORK_DIR}/debugfs.cmds" "$EXT" >/dev/null 2>&1
+ext_exists "${SHARE_DROPIN}/test.conf" && ext_exists /etc/systemd/system/multi-user.target.wants/qemu-test-write.service \
+    || die "Could not prepare the second boot."
+
+log "Second boot (p3 mounted, setup skipped, USB export watcher)"
+if boot "${WORK_DIR}/boot2.log" "${HOST_NAME} login:"$'\n''usb-share-watch: files changed, re-exporting' \
+        'Kernel panic|Internal error' -snapshot; then
     # The console output has colour codes between the words.
     check "p3 is mounted on second boot"      in_log 'Mounted.*mnt-usb_share\.mount' "${WORK_DIR}/boot2.log"
     check "setup does not run again"          not_in_log 'usb-storage-setup: ' "${WORK_DIR}/boot2.log"
     check "SSH server started"                in_log 'Started.*(ssh\.service|OpenBSD Secure Shell)' "${WORK_DIR}/boot2.log"
+    check "USB export watcher started"        in_log 'Started.*usb-share\.service' "${WORK_DIR}/boot2.log"
+    check "test file written to the drive"    in_log 'qemu-test: file written' "${WORK_DIR}/boot2.log"
+    check "drive re-exported after a change"  in_log 'usb-share-watch: files changed, re-exporting' "${WORK_DIR}/boot2.log"
+    check "watcher keeps running"             not_in_log 'usb-share-watch: (inotifywait|.*not found)' "${WORK_DIR}/boot2.log"
 else
     echo "  FAIL  second boot"; FAILED=1
 fi

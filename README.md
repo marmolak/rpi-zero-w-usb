@@ -170,8 +170,9 @@ Examples:
 
 ### Packages: on the PC or on the Pi
 
-The Pi needs a few extra packages (Samba, python3-watchdog, and with `-a`/`-O`
-dnsmasq-base and overlayroot). There are two ways to get them:
+The Pi needs a few extra packages (Samba, and with `-O` overlayroot;
+inotify-tools, dosfstools and dnsmasq-base for `-a` are already in the
+stock image and are only checked). There are two ways to get them:
 
 - **On the Pi on first boot (default).** Needs internet on the first boot, so
   give the Wi-Fi network with `-W`/`-P` (or set it up in Raspberry Pi
@@ -284,7 +285,9 @@ PC it only edits the image file (no mounting, no root):
 - with `-z`: compresses the result with xz.
 
 The USB drive is exported by `g_mass_storage` from `usb-share.service`
-(`/usr/local/sbin/usb-share-watch`).
+(`/usr/local/sbin/usb-share-watch`). It watches the drive with `inotifywait`
+and re-exports it `REFRESH_DELAY` seconds (default 30) after the last change
+from the Pi (Samba), so the computer sees the new files.
 
 Repository layout:
 
