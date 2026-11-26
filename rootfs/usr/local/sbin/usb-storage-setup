@@ -81,18 +81,52 @@ if [ ! -b "$PART" ]; then
     echo "start=${START}, type=c" | sfdisk --append --no-reread "$DISK"
     partx -a -n "$PART_NUM" "$DISK"
     udevadm settle
+    # The new partition can start where an old one did (the card was used
+    # before, dd writes only the image). Clear old signatures and the first
+    # 2 MiB, so a stale file system is not taken for the drive of an earlier
+    # version: wipefs leaves the rest of an old FAT boot sector, blkid still
+    # finds it after the new partition table is written into the same
+    # sector, and an old FAT at 1 MiB would skip the formatting.
+    wipefs -a -q "$PART"
+    dd if=/dev/zero of="$PART" bs=1M count=2 conv=fsync status=none
+    CREATED=1
 fi
 
-if [ -z "$(blkid -s TYPE -o value "$PART" || true)" ]; then
-    log "formatting ${PART} as FAT32"
-    mkfs.vfat -F 32 -n "$LABEL" "$PART"
+# The USB drive looks like a normal flash drive to the computer: p3 holds
+# its own partition table (MBR) with one active FAT32 partition starting at
+# 1 MiB, exactly like the disk image of the original rpi-usb.sh. Some hosts
+# (TVs, car radios, ...) do not accept a FAT file system without a partition
+# table. The Pi mounts the inner partition through a loop device at that
+# offset.
+INNER_OFFSET=$((2048 * 512))
+PTTYPE=$(blkid -p -s PTTYPE -o value "$PART" 2>/dev/null || true)
+FSTYPE=$(blkid -p -s TYPE -o value "$PART" 2>/dev/null || true)
+if [ -z "${CREATED:-}" ] && [ -n "$FSTYPE" ] && [ -z "$PTTYPE" ]; then
+    # FAT directly on p3, made by an earlier version: keep it.
+    log "${PART} has a file system without partition table (earlier version), keeping it"
+    MOUNT_OPTS="defaults,nofail,flush,umask=000 0 2"
+else
+    if [ -z "$PTTYPE" ]; then
+        log "creating the partition table of the USB drive on ${PART}"
+        printf 'label: dos\nstart=2048, type=c, bootable\n' \
+            | sfdisk --no-reread --no-tell-kernel -q "$PART"
+    fi
+    INNER_SIZE=$(( ($(cat "/sys/class/block/$(basename "$PART")/size") - 2048) * 512 ))
+    LOOP=$(losetup --show -f -o "$INNER_OFFSET" --sizelimit "$INNER_SIZE" "$PART")
+    if [ -z "$(blkid -p -s TYPE -o value "$LOOP" 2>/dev/null || true)" ]; then
+        log "formatting the USB drive as FAT32"
+        mkfs.vfat -F 32 -h 2048 -n "$LABEL" "$LOOP" || { losetup -d "$LOOP"; exit 1; }
+    fi
+    losetup -d "$LOOP"
+    # No fsck at boot (pass 0): fsck cannot use the offset.
+    MOUNT_OPTS="loop,offset=${INNER_OFFSET},defaults,nofail,flush,umask=000 0 0"
 fi
 
 PARTUUID=$(blkid -s PARTUUID -o value "$PART")
 mkdir -p "$MOUNTPOINT" "$STATE_DIR"
 if ! grep -q "[[:space:]]${MOUNTPOINT}[[:space:]]" /etc/fstab; then
     log "adding ${MOUNTPOINT} to /etc/fstab"
-    echo "PARTUUID=${PARTUUID} ${MOUNTPOINT} vfat defaults,nofail,flush,umask=000 0 2" >> /etc/fstab
+    echo "PARTUUID=${PARTUUID} ${MOUNTPOINT} vfat ${MOUNT_OPTS}" >> /etc/fstab
     systemctl daemon-reload
 fi
 mountpoint -q "$MOUNTPOINT" || mount "$MOUNTPOINT"

@@ -205,8 +205,9 @@ What the first boot does:
 - cloud-init creates the user, sets the hostname and enables SSH,
 - `usb-storage-setup.service`:
   1. grows the root partition to `-r` (default 3G),
-  2. creates the USB drive partition in the rest of the card (FAT32, label
-     `USBDISK`) and mounts it at `/mnt/usb_share`,
+  2. creates the USB drive partition in the rest of the card (with its own
+     partition table and a FAT32 partition, label `USBDISK`) and mounts it
+     at `/mnt/usb_share`,
   3. installs missing packages and shares the drive via Samba,
   4. with `-a`: switches Wi-Fi to the access point,
   5. with `-O`: enables the read-only overlay and reboots.
@@ -244,9 +245,16 @@ re-attaching, read-only USB, ...).
 SD card layout after the first boot:
 
 ```
-| boot (FAT, 512M) | root (ext4, -r, default 3G) | USB drive (FAT32, rest of the card) |
+| boot (FAT, 512M) | root (ext4, -r, default 3G) | USB drive (rest of the card)          |
+                                                  | MBR | FAT32 'USBDISK' (from 1 MiB)    |
      mmcblk0p1              mmcblk0p2                       mmcblk0p3
 ```
+
+The USB drive partition p3 is exported to the computer as a whole disk, so
+it has its own partition table with one active FAT32 partition, like a
+normal flash drive (some TVs, car radios etc. do not accept a FAT file
+system without one). The Pi mounts that inner partition via a loop device
+(`loop,offset=1048576` in `/etc/fstab`).
 
 The script never shrinks a mounted filesystem (not possible with ext4). On the
 PC it only edits the image file (no mounting, no root):

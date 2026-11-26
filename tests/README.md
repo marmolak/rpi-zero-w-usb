@@ -36,8 +36,9 @@ First boot, on a fresh card (default 8G):
 - p1 (boot) is unchanged,
 - p2 (root) is grown to `ROOT_SIZE` (from `/etc/usb-storage.conf`, `-r` of
   `build-image.sh`) and the ext4 fills it and is consistent,
-- p3 starts right behind p2, ends at the end of the card, type `c`, FAT32
-  with label `USBDISK`,
+- p3 starts right behind p2, ends at the end of the card, type `c`,
+- p3 (the USB drive) has its own partition table with one active FAT32
+  partition at 1 MiB, label `USBDISK`,
 - `/etc/fstab` mounts p3 at `/mnt/usb_share`, the setup is marked done,
 - the stock Raspberry Pi OS resize did not run,
 - cloud-init created the user from `build-image.sh` (default `usbpi`, uid

@@ -246,6 +246,9 @@ ext_exists() { debugfs -R "stat $1" "$EXT" 2>&1 | grep -q '^Inode:'; }
 ext_link()   { debugfs -R "stat $1" "$EXT" 2>/dev/null | sed -n 's/^Fast link dest: "\(.*\)"$/\1/p'; }
 ext_has()    { has "$2" "$(ext_cat "$1")"; }            # ext_has FILE REGEX
 
+# hex_at OFFSET COUNT: bytes of the emulated card as one hex string.
+hex_at()     { od -An -tx1 -j "$1" -N "$2" "$SD" | tr -d ' \n'; }
+
 sfdisk -l "$SD" | grep -E "^${SD}[0-9]" | sed "s|${SD}|  sd.img|"
 
 CARD_SECTORS=$((CARD_BYTES / 512))
@@ -264,11 +267,19 @@ check "root ext4 is consistent"               e2fsck -fn "$EXT"
 EXT_BLOCKS=$(debugfs -R stats "$EXT" 2>/dev/null | awk -F: '/^Block count/ { gsub(/ /, "", $2); print $2 }')
 check "root ext4 fills its partition"         eq "$((EXT_BLOCKS * 8))" "$P2_SIZE"
 if [ -n "$P3_START" ]; then
-    P3_FAT="${SD}@@$((P3_START * 512))"
-    check "p3 is FAT32"                       has 'disk type="FAT32' "$(minfo -i "$P3_FAT" ::)"
-    check "p3 label is USBDISK"               has 'USBDISK' "$(mlabel -s -i "$P3_FAT" ::)"
+    # The USB drive (p3) has its own partition table: one active FAT32 (LBA)
+    # partition at 1 MiB. MBR entry 1 is at byte 446: flag, ..., type at +4,
+    # start sector (little endian) at +8.
+    P3_MBR=$((P3_START * 512))
+    P3_FAT="${SD}@@$(( (P3_START + 2048) * 512 ))"
+    check "USB drive has a partition table"   eq "$(hex_at $((P3_MBR + 510)) 2)" "55aa"
+    check "USB drive partition is active"     eq "$(hex_at $((P3_MBR + 446)) 1)" "80"
+    check "USB drive partition is FAT32 (c)"  eq "$(hex_at $((P3_MBR + 450)) 1)" "0c"
+    check "USB drive partition starts at 1 MiB" eq "$(hex_at $((P3_MBR + 454)) 4)" "00080000"
+    check "USB drive partition is FAT32"      has 'disk type="FAT32' "$(minfo -i "$P3_FAT" ::)"
+    check "USB drive label is USBDISK"        has 'USBDISK' "$(mlabel -s -i "$P3_FAT" ::)"
 fi
-check "fstab mounts p3 at /mnt/usb_share"      ext_has /etc/fstab 'PARTUUID=.*-03 /mnt/usb_share vfat'
+check "fstab mounts p3 at /mnt/usb_share"      ext_has /etc/fstab 'PARTUUID=.*-03 /mnt/usb_share vfat loop,offset=1048576,'
 check "setup is marked done"                  ext_exists /var/lib/usb-storage/setup-done
 check "stock resize did not run"              not_in_log 'rpi-resize|growpart' "${WORK_DIR}/boot1.log"
 
