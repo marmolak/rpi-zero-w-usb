@@ -114,9 +114,11 @@ fi
 [ -f "$BUILT_IMAGE" ] || die "Image not found: $BUILT_IMAGE"
 
 log "Preparing emulated SD card (${CARD_SIZE})"
+# Sparse copy: blocks of zeros (most of the free space in the image) take
+# no disk space; the 8 GB card is extended with a hole below as well.
 case "$BUILT_IMAGE" in
-    *.xz) xz -dc "$BUILT_IMAGE" > "$SD" ;;
-    *)    cp "$BUILT_IMAGE" "$SD" ;;
+    *.xz) xz -dc "$BUILT_IMAGE" | dd of="$SD" bs=4M iflag=fullblock conv=sparse status=none ;;
+    *)    cp --sparse=always "$BUILT_IMAGE" "$SD" ;;
 esac
 [ "$(stat -c %s "$SD")" -le "$CARD_BYTES" ] || die "Image is bigger than the card size ${CARD_SIZE}."
 
