@@ -227,12 +227,30 @@ boot() {
     [ "$result" = ok ]
 }
 
+# QEMU is stopped hard after a boot, the ext4 journal of the card is not
+# replayed. Replay it before the card is read or changed with debugfs: else
+# the kernel replays it on the next boot over the debugfs changes (the units
+# for the second boot never showed up). Only the journal, no repairs, so the
+# consistency check below still means something. e2fsck cannot replay it
+# through "file?offset=", the root partition is copied out and back.
+ext_replay_journal() {
+    local root="${WORK_DIR}/root-journal.img" off size rc=0
+    debugfs -R stats "$EXT" 2>/dev/null | grep needs_recovery >/dev/null || return 0
+    off=$(( $(part_field 2 start) * 512 )); size=$(( $(part_field 2 size) * 512 ))
+    dd if="$SD" of="$root" bs=4M iflag=skip_bytes,count_bytes skip="$off" count="$size" conv=sparse status=none
+    e2fsck -E journal_only -y "$root" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -le 1 ] || { rm -f "$root"; die "Replaying the ext4 journal of the card failed (e2fsck exit ${rc})."; }
+    dd if="$root" of="$SD" bs=4M oflag=seek_bytes seek="$off" conv=notrunc status=none
+    rm -f "$root"
+}
+
 log "First boot (emulation is slow, this takes several minutes)"
 # cloud-init creates the user and enables SSH, wait for its last stage too.
 boot "${WORK_DIR}/boot1.log" $'usb-storage-setup: done\nFinished.*cloud-final\\.service' \
     'Kernel panic|Internal error|Failed to start.*usb-storage-setup|usb-storage-setup\.service: Main process exited' \
     || { grep 'usb-storage-setup' "${WORK_DIR}/boot1.log" | tail -20; die "First boot failed."; }
 grep -a 'usb-storage-setup: ' "${WORK_DIR}/boot1.log" | sed 's/^.*usb-storage-setup: /  setup: /'
+ext_replay_journal
 
 # --- Checks ------------------------------------------------------------------
 
@@ -252,10 +270,12 @@ in_log()     { grep -aEq -- "$1" "$2"; }                # in_log REGEX FILE
 not_in_log() { ! grep -aEq -- "$1" "$2"; }              # not_in_log REGEX FILE
 not()        { ! "$@"; }                                # not COMMAND...
 
-# Files in the root filesystem of the emulated card.
-ext_cat()    { debugfs -R "cat $1" "$EXT" 2>/dev/null; }
-ext_exists() { debugfs -R "stat $1" "$EXT" 2>&1 | grep -q '^Inode:'; }
-ext_link()   { debugfs -R "stat $1" "$EXT" 2>/dev/null | sed -n 's/^Fast link dest: "\(.*\)"$/\1/p'; }
+# Files in the root filesystem of the emulated card. Read with -c (no
+# bitmaps): after QEMU is stopped hard their checksums can be stale and
+# debugfs would not open the file system at all.
+ext_cat()    { debugfs -c -R "cat $1" "$EXT" 2>/dev/null; }
+ext_exists() { debugfs -c -R "stat $1" "$EXT" 2>&1 | grep -q '^Inode:'; }
+ext_link()   { debugfs -c -R "stat $1" "$EXT" 2>/dev/null | sed -n 's/^Fast link dest: "\(.*\)"$/\1/p'; }
 ext_has()    { has "$2" "$(ext_cat "$1")"; }            # ext_has FILE REGEX
 
 # hex_at OFFSET COUNT: bytes of the emulated card as one hex string.
@@ -386,7 +406,10 @@ EOF
 debugfs -w -f "${WORK_DIR}/debugfs.cmds" "$EXT" >/dev/null 2>&1
 ext_exists /var/lib/usb-storage/setup-done && die "Could not prepare the third boot."
 WARNING='!!! USB storage setup: Packages not installed \(samba\)'
-if boot "${WORK_DIR}/boot3.log" "${WARNING}"$'\n'"${HOST_NAME} login:" 'Kernel panic|Internal error'; then
+# apt builds its package cache first, which takes many minutes in the
+# emulation (8+ on the Zero 2 W): this boot gets twice the time.
+if BOOT_TIMEOUT=$((BOOT_TIMEOUT * 2)) boot "${WORK_DIR}/boot3.log" "${WARNING}"$'\n'"${HOST_NAME} login:" 'Kernel panic|Internal error'; then
+    ext_replay_journal
     check "warning on the console"            in_log "$WARNING" "${WORK_DIR}/boot3.log"
     check "warning names the cause"           in_log 'No Wi-Fi network is configured' "${WORK_DIR}/boot3.log"
     check "warning above the login prompt"    eq "$(ext_link /etc/issue.d/usb-storage.issue)" "/run/usb-storage/warning.issue"

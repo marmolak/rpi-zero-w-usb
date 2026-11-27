@@ -88,6 +88,7 @@ the real image:
 | `initcall_blacklist=bcm2835_power_driver_init,...` | QEMU does not emulate the power domain block, the driver crashes the kernel |
 | kernel, initramfs and device tree passed to QEMU directly | QEMU does not run the Raspberry Pi firmware, `config.txt`/`cmdline.txt` are not used |
 | card truncated to a power of two | QEMU requires it for SD cards |
+| after a boot that changes the card: the ext4 journal is replayed (on a copy of the root partition) | QEMU is stopped hard; else the next boot replays the journal over the changes the test makes with debugfs |
 
 ### Manual run
 
