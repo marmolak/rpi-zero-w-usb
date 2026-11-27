@@ -541,7 +541,9 @@ install_rootfs_files() {
         esac
         ext_put "$src" "/${file#./}" "$mode"
     done < <(cd "${SCRIPT_DIR}/rootfs" && find . -type f -print0)
-    for unit in usb-storage-setup.service usb-share.service usb-storage-ap.service; do
+    # usb-storage-ap.service is enabled only with -a (configure_access_point):
+    # it waits for wlan0, which delays the boot when there is no Wi-Fi.
+    for unit in usb-storage-setup.service usb-share.service; do
         ext_symlink "/etc/systemd/system/multi-user.target.wants/${unit}" "/etc/systemd/system/${unit}"
     done
 }
@@ -667,10 +669,10 @@ EOF
     ext_put "${TMP}/wifi.nmconnection" /etc/NetworkManager/system-connections/usb-storage-wifi.nmconnection 600
 }
 
-# NetworkManager access point (-a). Created with autoconnect off: the first
-# boot may still need the Wi-Fi client (-W or from Imager) to install
-# packages, usb-storage-setup switches to the AP when it is done. After that
-# its higher priority wins over the client on every boot.
+# Access point (-a), run by usb-storage-ap.service. The service does nothing
+# until usb-storage-setup switches Wi-Fi to the AP at the end of the first
+# boot: that boot may still need the Wi-Fi client (-W or from Imager) to
+# install packages.
 configure_access_point() {
     local ssid_hex psk_hex
     log "Configuring Wi-Fi access point '${AP_SSID}'"
@@ -701,6 +703,8 @@ network={
 }
 EOF
     ext_put "${TMP}/ap.conf" /etc/usb-storage-ap.conf 600
+    ext_symlink /etc/systemd/system/multi-user.target.wants/usb-storage-ap.service \
+        /etc/systemd/system/usb-storage-ap.service
 }
 
 fat_get cmdline.txt "${TMP}/cmdline.txt"
