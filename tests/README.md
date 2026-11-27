@@ -86,6 +86,7 @@ the real image:
 | second boot: drop-in for `usb-share.service` (output to the console), a unit that writes a file to the drive, `REFRESH_DELAY=2` | the test sees the watcher re-export the drive |
 | `bcm2708-rpi-zero.dtb` instead of `bcm2708-rpi-zero-w.dtb` (`-m zero`), `bcm2710-rpi-cm3.dtb` instead of `bcm2710-rpi-zero-2-w.dtb` (`-m zero2`) | on the Zero W / Zero 2 W the PL011 UART is used by Bluetooth, and the mini UART does not work in QEMU, the console would stay silent |
 | `initcall_blacklist=bcm2835_power_driver_init,...` | QEMU does not emulate the power domain block, the driver crashes the kernel |
+| `systemd.default_device_timeout_sec=600` | the emulated ARMv6 is so slow that udev needs over a minute for the disk devices, after the default 90 s systemd goes to emergency mode |
 | kernel, initramfs and device tree passed to QEMU directly | QEMU does not run the Raspberry Pi firmware, `config.txt`/`cmdline.txt` are not used |
 | card truncated to a power of two | QEMU requires it for SD cards |
 | after a boot that changes the card: the ext4 journal is replayed (on a copy of the root partition) | QEMU is stopped hard; else the next boot replays the journal over the changes the test makes with debugfs |
@@ -98,13 +99,13 @@ To look around in the emulated Pi yourself, after a test run:
 cd tests/work
 qemu-system-arm -M raspi0 -kernel kernel.img -initrd initramfs \
   -dtb bcm2708-rpi-zero.dtb -drive file=sd.img,if=sd,format=raw \
-  -append "console=ttyAMA0,115200 initcall_blacklist=bcm2835_power_driver_init,bcm2835_pm_driver_init root=/dev/mmcblk0p2 rootwait" \
+  -append "console=ttyAMA0,115200 initcall_blacklist=bcm2835_power_driver_init,bcm2835_pm_driver_init systemd.default_device_timeout_sec=600 root=/dev/mmcblk0p2 rootwait" \
   -nographic -snapshot
 
 # -m zero2
 qemu-system-aarch64 -M raspi3ap -kernel kernel8.img -initrd initramfs8 \
   -dtb bcm2710-rpi-cm3.dtb -drive file=sd.img,if=sd,format=raw \
-  -append "console=ttyAMA0,115200 initcall_blacklist=bcm2835_power_driver_init,bcm2835_pm_driver_init root=/dev/mmcblk0p2 rootwait" \
+  -append "console=ttyAMA0,115200 initcall_blacklist=bcm2835_power_driver_init,bcm2835_pm_driver_init systemd.default_device_timeout_sec=600 root=/dev/mmcblk0p2 rootwait" \
   -nographic -snapshot
 ```
 

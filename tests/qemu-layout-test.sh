@@ -189,9 +189,12 @@ truncate -s "$CARD_BYTES" "$SD"
 # --- Boot --------------------------------------------------------------------
 
 # bcm2835_power is not emulated by QEMU and crashes the kernel, so it is
-# skipped.
+# skipped. The emulated ARMv6 is so slow that udev needs over a minute to
+# create the disk devices; systemd waits 90 s for them by default and then
+# goes to emergency mode, so it waits longer here.
 APPEND="earlycon=pl011,mmio32,${UART} console=ttyAMA0,115200 \
 initcall_blacklist=bcm2835_power_driver_init,bcm2835_pm_driver_init \
+systemd.default_device_timeout_sec=600 \
 root=PARTUUID=${ROOT_PARTUUID} rootfstype=ext4 fsck.repair=yes rootwait"
 
 # boot LOG SUCCESS_REGEXES FAILURE_REGEX [extra qemu args]
@@ -237,7 +240,9 @@ boot() {
 # through "file?offset=", the root partition is copied out and back.
 ext_replay_journal() {
     local root="${WORK_DIR}/root-journal.img" off size rc=0
-    debugfs -R stats "$EXT" 2>/dev/null | grep needs_recovery >/dev/null || return 0
+    # -c: with stale bitmap checksums debugfs would not open it and the
+    # replay would be skipped.
+    debugfs -c -R stats "$EXT" 2>/dev/null | grep needs_recovery >/dev/null || return 0
     off=$(( $(part_field 2 start) * 512 )); size=$(( $(part_field 2 size) * 512 ))
     dd if="$SD" of="$root" bs=4M iflag=skip_bytes,count_bytes skip="$off" count="$size" conv=sparse status=none
     e2fsck -E journal_only -y "$root" >/dev/null 2>&1 || rc=$?
