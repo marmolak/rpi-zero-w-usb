@@ -40,16 +40,17 @@ trap on_exit EXIT
 # Why apt cannot reach the package mirror, in words for the user.
 network_problem() {
     local ssid reason
+    # No client network first: then the radio state does not matter.
+    if ! nmcli -t -f NAME connection show 2>/dev/null | grep -x usb-storage-wifi >/dev/null; then
+        echo "No Wi-Fi network is configured (build-image.sh -W/-P), there is no network."
+        return
+    fi
     if rfkill list wifi 2>/dev/null | grep 'Soft blocked: yes' >/dev/null; then
         echo "Wi-Fi is blocked (rfkill), unblock it: sudo rfkill unblock wlan"
         return
     fi
     if [ "$(nmcli radio wifi 2>/dev/null)" = disabled ]; then
         echo "Wi-Fi is switched off in NetworkManager, switch it on: sudo nmcli radio wifi on"
-        return
-    fi
-    if ! nmcli -t -f NAME connection show 2>/dev/null | grep -x usb-storage-wifi >/dev/null; then
-        echo "No Wi-Fi network is configured (build-image.sh -W/-P), there is no network."
         return
     fi
     ssid=$(nmcli -g 802-11-wireless.ssid connection show usb-storage-wifi 2>/dev/null)
