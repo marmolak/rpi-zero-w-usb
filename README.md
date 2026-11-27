@@ -299,7 +299,8 @@ PC it only edits the image file (no mounting, no root):
 - with `-W`: adds a NetworkManager Wi-Fi connection and sets the country code,
 - enables USB device mode (`dtoverlay=dwc2,dr_mode=peripheral`, `dwc2` module),
 - installs the files from `rootfs/` and enables the services,
-- with `-a`: adds a NetworkManager AP connection and sets the country code,
+- with `-a`: writes the access point settings (`/etc/usb-storage-ap.conf`),
+  enables `usb-storage-ap.service` and sets the country code,
 - sets swap to zram only (the stock swap file would fill the small root and
   cannot work on the read-only overlay),
 - if `-r` is smaller than the stock root partition (2.1G), shrinks it
@@ -334,7 +335,8 @@ lsblk                                   # p2 = root size, p3 = rest of the card
 journalctl -u usb-storage-setup         # what the first boot did
 systemctl status usb-share              # USB export
 usb-storage-overlay status
-nmcli connection show                   # Wi-Fi / access point
+nmcli connection show                   # Wi-Fi client
+systemctl status usb-storage-ap         # access point (-a)
 ```
 
 - **The setup did not finish** (e.g. no internet for packages): read
@@ -358,7 +360,23 @@ The original script that is run directly on the Pi lives in
 
 ## FAQ
 
-Q: Why plain bash?
+**Why does the drive disappear for a moment after I write files over Samba?**
 
-A: Because I have some issues with NixOS for now (first boot is ok, then it stuck)
-and I'm not ready to learn ansible again :/.
+The computer does not expect a USB drive to change under it, it caches what
+it has read. So the Pi detaches the drive and attaches it again
+`REFRESH_DELAY` seconds (default 30) after the last change, and the computer
+reads it fresh. A copy of many files causes one re-attach, after the copy.
+Set a longer delay in `/etc/usb-storage.conf` if the copies are slow.
+
+**Can the computer write to the drive over USB?**
+
+No, it is read-only for the computer (`USB_READONLY=1`). The Pi has the same
+file system mounted for Samba; two systems writing to it at once would
+corrupt it. Write over Samba.
+
+**Why does the drive show up as a SanDisk Cruzer?**
+
+The Pi uses the USB IDs of a SanDisk Cruzer Switch, taken over from the
+original script in `inplace/`. Most likely because some USB hosts (car
+radios, TVs, printers, ...) only accept drives they know. Change them in
+`rootfs/usr/local/sbin/usb-share-watch` if your host takes any USB drive.
