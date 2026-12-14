@@ -1,0 +1,301 @@
+#!/usr/bin/env bash
+#
+# First-boot setup: grow the root partition to ROOT_SIZE, create the USB
+# storage partition in the unallocated space
+# behind it, format it, mount it and share it via Samba.
+# Idempotent, every step is skipped when already done.
+
+set -euo pipefail
+
+# shellcheck source=/dev/null
+. /etc/usb-storage.conf
+
+STATE_DIR=/var/lib/usb-storage
+/usr/local/sbin/usb-storage-warn --clear || true
+# Fallback to the rfkill default of build-image.sh: the Wi-Fi country is
+# set, the radio must not stay blocked.
+if [ -n "$(ls /etc/NetworkManager/system-connections/ 2>/dev/null)" ] || [ -f /etc/usb-storage-ap.conf ]; then
+    rfkill unblock wlan 2>/dev/null || true
+    nmcli radio wifi on 2>/dev/null || true
+fi
+MIN_FREE_SECTORS=$((64 * 2048))  # 64 MiB
+
+LAST_LOG=""
+log() { LAST_LOG="$*"; echo "usb-storage-setup: $*"; }
+
+# Problems are shown on the screen, at the login prompt, over SSH and in a
+# file on the boot partition (usb-storage-warn).
+WARNED=0
+warn() { WARNED=1; /usr/local/sbin/usb-storage-warn "$@" || true; }
+
+on_exit() {
+    local rc=$?
+    if [ "$rc" -ne 0 ] && [ "$WARNED" -eq 0 ]; then
+        warn "Setup failed: ${LAST_LOG:-unknown error} (exit code ${rc})." \
+             "It is tried again on the next boot. Details: journalctl -u usb-storage-setup -b"
+    fi
+}
+trap on_exit EXIT
+
+# Why apt cannot reach the package mirror, in words for the user.
+network_problem() {
+    local ssid reason
+    # No client network first: then the radio state does not matter.
+    if ! nmcli -t -f NAME connection show 2>/dev/null | grep -x usb-storage-wifi >/dev/null; then
+        echo "No Wi-Fi network is configured (build-image.sh -W/-P), there is no network."
+        return
+    fi
+    if rfkill list wifi 2>/dev/null | grep 'Soft blocked: yes' >/dev/null; then
+        echo "Wi-Fi is blocked (rfkill), unblock it: sudo rfkill unblock wlan"
+        return
+    fi
+    if [ "$(nmcli radio wifi 2>/dev/null)" = disabled ]; then
+        echo "Wi-Fi is switched off in NetworkManager, switch it on: sudo nmcli radio wifi on"
+        return
+    fi
+    ssid=$(nmcli -g 802-11-wireless.ssid connection show usb-storage-wifi 2>/dev/null)
+    if [ "$(nmcli -g GENERAL.STATE connection show usb-storage-wifi 2>/dev/null)" != activated ]; then
+        # Last reason NetworkManager gave for a failed connection on wlan0.
+        reason=$(journalctl -b -u NetworkManager -o cat 2>/dev/null \
+            | sed -n "s/.*device (wlan0): state change: .* -> failed (reason '\([a-z-]*\)'.*/\1/p" | tail -n 1)
+        case "$reason" in
+            no-secrets|supplicant-*)
+                echo "Cannot connect to Wi-Fi '${ssid}': wrong password (build-image.sh -P)?" ;;
+            ssid-not-found)
+                echo "Wi-Fi '${ssid}' not found: wrong name, a hidden network without -X," \
+                     "or 5 GHz only (the Pi Zero has 2.4 GHz only)?" ;;
+            "")
+                echo "Not connected to Wi-Fi '${ssid}' (yet)." ;;
+            *)
+                echo "Cannot connect to Wi-Fi '${ssid}' (NetworkManager: ${reason})." ;;
+        esac
+        return
+    fi
+    if [ -z "$(ip route show default)" ]; then
+        echo "Connected to Wi-Fi '${ssid}', but there is no router (no default route)."
+    elif ! getent hosts archive.raspberrypi.com >/dev/null; then
+        echo "Connected to Wi-Fi '${ssid}', but DNS does not work."
+    elif [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" != yes ]; then
+        echo "Connected to Wi-Fi '${ssid}', but apt fails and the clock is not synchronized (NTP blocked?)."
+    else
+        echo "Connected to Wi-Fi '${ssid}', but apt cannot download the packages."
+    fi
+}
+
+install_packages() {
+    local missing=() pkg
+    for pkg in $PACKAGES; do
+        dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep "ok installed" >/dev/null || missing+=("$pkg")
+    done
+    [ ${#missing[@]} -eq 0 ] && return 0
+
+    log "installing ${missing[*]}"
+    for attempt in $(seq 1 "${APT_ATTEMPTS:-30}"); do
+        if apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"; then
+            return 0
+        fi
+        log "apt failed (attempt ${attempt}), waiting for network"
+        # Give the Wi-Fi a minute before telling the user.
+        if [ "$attempt" -ge 3 ]; then
+            warn "Cannot install the packages (${missing[*]})." "$(network_problem)" \
+                 "Trying again (attempt ${attempt} of ${APT_ATTEMPTS:-30})."
+        fi
+        sleep "${APT_RETRY_DELAY:-20}"
+    done
+    warn "Packages not installed (${missing[*]})." "$(network_problem)" \
+         "Samba, the access point and the USB export wait for them; tried again on the next boot."
+    return 1
+}
+
+ROOT_PART=$(findmnt -no SOURCE /)
+ROOT_NAME=$(basename "$ROOT_PART")
+DISK_NAME=$(lsblk -no PKNAME "$ROOT_PART")
+DISK="/dev/${DISK_NAME}"
+ROOT_NUM=$(cat "/sys/class/block/${ROOT_NAME}/partition")
+PART_NUM=$((ROOT_NUM + 1))
+case "$DISK_NAME" in
+    *[0-9]) PART="${DISK}p${PART_NUM}" ;;
+    *)      PART="${DISK}${PART_NUM}" ;;
+esac
+
+# Sysfs sizes are always in 512 byte sectors.
+DISK_SECTORS=$(cat "/sys/class/block/${DISK_NAME}/size")
+ROOT_START=$(cat "/sys/class/block/${ROOT_NAME}/start")
+ROOT_SECTORS=$(cat "/sys/class/block/${ROOT_NAME}/size")
+
+# 1. Grow the root partition to ROOT_SIZE (only while it is the last one).
+#    Growing a mounted ext4 is supported, the stock resize does the same.
+TARGET_SECTORS=$(( $(numfmt --from=iec "$ROOT_SIZE") / 512 / 2048 * 2048 ))
+if [ ! -b "$PART" ] && [ "$ROOT_SECTORS" -lt "$TARGET_SECTORS" ]; then
+    if [ $((ROOT_START + TARGET_SECTORS + MIN_FREE_SECTORS)) -gt "$DISK_SECTORS" ]; then
+        log "SD card too small for a ${ROOT_SIZE} root partition plus USB storage"
+        exit 1
+    fi
+    log "growing ${ROOT_PART} to ${ROOT_SIZE}"
+    echo ", ${TARGET_SECTORS}" | sfdisk --no-reread -N "$ROOT_NUM" "$DISK"
+    partx -u -n "$ROOT_NUM" "$DISK"
+    resize2fs "$ROOT_PART"
+    ROOT_SECTORS=$(cat "/sys/class/block/${ROOT_NAME}/size")
+fi
+
+# 2. USB storage partition in the rest of the card. Done before installing
+#    packages, so the card layout is final even without network.
+if [ ! -b "$PART" ]; then
+    # First 1 MiB aligned sector behind the root partition.
+    START=$(( (ROOT_START + ROOT_SECTORS + 2047) / 2048 * 2048 ))
+
+    if [ $((DISK_SECTORS - START)) -lt "$MIN_FREE_SECTORS" ]; then
+        log "not enough free space behind ${ROOT_PART}, was the root partition expanded?"
+        exit 1
+    fi
+
+    log "creating ${PART} (start sector ${START})"
+    # Type c = W95 FAT32 (LBA). Explicit start, otherwise sfdisk could use the
+    # small gap in front of the boot partition.
+    echo "start=${START}, type=c" | sfdisk --append --no-reread "$DISK"
+    partx -a -n "$PART_NUM" "$DISK"
+    udevadm settle
+    # The new partition can start where an old one did (the card was used
+    # before, dd writes only the image). Clear old signatures and the first
+    # 2 MiB, so a stale file system is not taken for the drive of an earlier
+    # version: wipefs leaves the rest of an old FAT boot sector, blkid still
+    # finds it after the new partition table is written into the same
+    # sector, and an old FAT at 1 MiB would skip the formatting.
+    wipefs -a -q "$PART"
+    dd if=/dev/zero of="$PART" bs=1M count=2 conv=fsync status=none
+    CREATED=1
+fi
+
+# The USB drive looks like a normal flash drive to the computer: p3 holds
+# its own partition table (MBR) with one active FAT32 (or exFAT, USB_FS)
+# partition starting at 1 MiB, like the disk image of the original rpi-usb.sh. Some hosts
+# (TVs, car radios, ...) do not accept a FAT file system without a partition
+# table. The Pi mounts the inner partition through a loop device at that
+# offset.
+INNER_OFFSET=$((2048 * 512))
+case "${USB_FS:-fat32}" in
+    exfat) INNER_TYPE=7 ;;   # exFAT/NTFS
+    *)     INNER_TYPE=c ;;   # W95 FAT32 (LBA)
+esac
+PTTYPE=$(blkid -p -s PTTYPE -o value "$PART" 2>/dev/null || true)
+FSTYPE=$(blkid -p -s TYPE -o value "$PART" 2>/dev/null || true)
+if [ -z "${CREATED:-}" ] && [ -n "$FSTYPE" ] && [ -z "$PTTYPE" ]; then
+    # FAT directly on p3, made by an earlier version: keep it.
+    log "${PART} has a file system without partition table (earlier version), keeping it"
+    MOUNT_FS=vfat
+    MOUNT_OPTS="defaults,nofail,flush,umask=000 0 2"
+else
+    if [ -z "$PTTYPE" ]; then
+        log "creating the partition table of the USB drive on ${PART}"
+        printf 'label: dos\nstart=2048, type=%s, bootable\n' "$INNER_TYPE" \
+            | sfdisk --no-reread --no-tell-kernel -q "$PART"
+    fi
+    INNER_SIZE=$(( ($(cat "/sys/class/block/$(basename "$PART")/size") - 2048) * 512 ))
+    LOOP=$(losetup --show -f -o "$INNER_OFFSET" --sizelimit "$INNER_SIZE" "$PART")
+    if [ -z "$(blkid -p -s TYPE -o value "$LOOP" 2>/dev/null || true)" ]; then
+        if [ "${USB_FS:-fat32}" = exfat ]; then
+            log "formatting the USB drive as exFAT"
+            mkfs.exfat -L "$LABEL" "$LOOP" || { losetup -d "$LOOP"; exit 1; }
+        else
+            log "formatting the USB drive as FAT32"
+            mkfs.vfat -F 32 -h 2048 -n "$LABEL" "$LOOP" || { losetup -d "$LOOP"; exit 1; }
+        fi
+    fi
+    # The file system that is there (an existing drive is kept as it is).
+    INNER_FS=$(blkid -p -s TYPE -o value "$LOOP" 2>/dev/null || true)
+    losetup -d "$LOOP"
+    # No fsck at boot (pass 0): fsck cannot use the offset. 'flush' is vfat only.
+    case "$INNER_FS" in
+        exfat) MOUNT_FS=exfat; MOUNT_OPTS="loop,offset=${INNER_OFFSET},defaults,nofail,umask=000 0 0" ;;
+        *)     MOUNT_FS=vfat;  MOUNT_OPTS="loop,offset=${INNER_OFFSET},defaults,nofail,flush,umask=000 0 0" ;;
+    esac
+fi
+
+PARTUUID=$(blkid -s PARTUUID -o value "$PART")
+mkdir -p "$MOUNTPOINT" "$STATE_DIR"
+if ! grep -q "[[:space:]]${MOUNTPOINT}[[:space:]]" /etc/fstab; then
+    log "adding ${MOUNTPOINT} to /etc/fstab"
+    echo "PARTUUID=${PARTUUID} ${MOUNTPOINT} ${MOUNT_FS} ${MOUNT_OPTS}" >> /etc/fstab
+    systemctl daemon-reload
+fi
+mountpoint -q "$MOUNTPOINT" || mount "$MOUNTPOINT"
+
+echo "/dev/disk/by-partuuid/${PARTUUID}" > "${STATE_DIR}/device"
+
+# 3. Packages. Without network this fails and the remaining steps (and the
+#    package installation) are retried on the next boot.
+install_packages
+apt-get clean
+/usr/local/sbin/usb-storage-warn --clear || true
+WARNED=0
+
+# Samba user with the password of the system user (NT hash from
+# build-image.sh). Windows 11 refuses guest access to shares.
+SAMBA_USER_FILE="${STATE_DIR}/samba-user"
+if [ -f "$SAMBA_USER_FILE" ] && command -v pdbedit >/dev/null; then
+    IFS=: read -r smb_user smb_hash < "$SAMBA_USER_FILE"
+    if smb_uid=$(id -u "$smb_user" 2>/dev/null); then
+        log "adding Samba user ${smb_user}"
+        smb_tmp=$(mktemp)
+        printf '%s:%s:%s:%s:[U          ]:LCT-%08X:\n' "$smb_user" "$smb_uid" \
+            XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX "$smb_hash" "$(date +%s)" > "$smb_tmp"
+        if pdbedit -i "smbpasswd:${smb_tmp}" -e tdbsam >/dev/null; then
+            rm -f "$SAMBA_USER_FILE"
+        else
+            log "adding the Samba user failed"
+        fi
+        rm -f "$smb_tmp"
+    else
+        log "no system user ${smb_user}, Samba user not added"
+    fi
+fi
+
+# The share has the name of the drive (LABEL), what the computer shows for
+# it over USB.
+SHARE="${LABEL:-USBDISK}"
+if [ -f /etc/samba/smb.conf ] && ! grep -Fxiq "[${SHARE}]" /etc/samba/smb.conf; then
+    log "adding [${SHARE}] Samba share"
+    cat >> /etc/samba/smb.conf <<EOF
+
+[${SHARE}]
+browseable = yes
+path = ${MOUNTPOINT}
+valid users = ${SAMBA_USER:-usbpi}
+read only = no
+create mask = 777
+EOF
+    systemctl restart smbd.service || true
+fi
+
+# The access point runs without NetworkManager (see usb-storage-ap): from
+# now on NetworkManager leaves wlan0 alone, also after a reboot.
+if [ "${AP_ENABLE:-0}" = 1 ] && [ -f /etc/usb-storage-ap.conf ]; then
+    log "switching Wi-Fi to access point"
+    printf '%s\n' '# Written by usb-storage-setup: wlan0 is the access point (usb-storage-ap).' \
+        '[keyfile]' 'unmanaged-devices=interface-name:wlan0' > /etc/NetworkManager/conf.d/usb-storage-ap.conf
+    nmcli general reload conf 2>/dev/null || true
+    systemctl start usb-storage-ap.service || true
+    sleep 5
+    if ! systemctl is-active --quiet usb-storage-ap.service; then
+        log "access point failed to start, check 'journalctl -u usb-storage-ap'"
+        # The setup is done, nothing would remove the file on the boot partition.
+        warn --runtime "The access point did not start." \
+             "It starts again on the next boot. Details: journalctl -u usb-storage-ap -b"
+    fi
+fi
+
+touch "${STATE_DIR}/setup-done"
+
+if [ "${OVERLAY_ENABLE:-0}" = 1 ] && ! grep -qw 'overlayroot=[^ ]*' /boot/firmware/cmdline.txt; then
+    log "enabling read-only root overlay, rebooting"
+    sync
+    if ! /usr/local/sbin/usb-storage-overlay on; then
+        # The setup is done and does not run again; the drive works without
+        # the overlay. The warning stays until the overlay is enabled.
+        log "read-only overlay not enabled"
+        warn "The read-only overlay was not enabled (see the messages above)." \
+             "The USB drive works without it. Enable it: sudo usb-storage-overlay on"
+    fi
+fi
+
+log "done"

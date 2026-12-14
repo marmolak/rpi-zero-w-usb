@@ -1,0 +1,15 @@
+[Unit]
+Description=Wi-Fi access point of the USB drive
+# Created by usb-storage-setup when it switches Wi-Fi to the access point.
+ConditionPathExists=/etc/NetworkManager/conf.d/usb-storage-ap.conf
+BindsTo=sys-subsystem-net-devices-wlan0.device
+After=sys-subsystem-net-devices-wlan0.device NetworkManager.service
+
+[Service]
+ExecStart=/usr/local/sbin/usb-storage-ap
+RuntimeDirectory=usb-storage-ap
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

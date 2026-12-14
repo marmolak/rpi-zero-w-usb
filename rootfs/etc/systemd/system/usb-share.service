@@ -1,0 +1,15 @@
+[Unit]
+Description=Export USB storage partition via g_mass_storage
+After=usb-storage-setup.service
+ConditionPathExists=/var/lib/usb-storage/setup-done
+RequiresMountsFor=/mnt/usb_share
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/usb-share-watch
+ExecStopPost=-/usr/sbin/modprobe -r g_mass_storage
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
